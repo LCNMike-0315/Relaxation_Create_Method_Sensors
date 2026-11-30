@@ -354,15 +354,15 @@ def sync_dynamic_route(force_led: bool = False):
         update_microbit_recommendation_led(None, force_send=force_led)
         return
 
-    q = urllib.parse.urlencode({"mod_id": MODULE_ID})
-    res = get_json(f"{top_url}/api/route?{q}", timeout=3.0)
+    q = urllib.parse.urlencode({"module_id": MODULE_ID})
+    res = get_json(f"{top_url}/api/directory?{q}", timeout=3.0)
     if not res or not res.get("middle_url"):
         return
 
-    new_mid = str(res.get("mid_id", "UNKNOWN")).strip().upper()
+    new_mid = str(res.get("assigned_room", "UNKNOWN")).strip().upper()
     new_url = str(res["middle_url"]).strip().rstrip("/")
     mode = res.get("mode", "auto")
-    move_rec = res.get("move_recommendation")
+    move_rec = res.get("recommendation")
 
     old_url = ""
     old_mid = ""
