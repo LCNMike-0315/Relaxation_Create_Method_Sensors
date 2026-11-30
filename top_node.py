@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 # Top-Layer Cluster Coordinator & Dynamic Room Router (1 Top Pi <- 1~3 Middle Pis <- 0~10 Bottom Pis each)
 # Aggregates room context vectors, tracks BLE proximity across rooms, recommends participant moves
@@ -416,11 +415,14 @@ DASHBOARD_HTML = """<!doctype html>
   .b-norm { background:#065f46; color:#d1fae5; }
   .b-steady { background:#065f46; color:#6ee7b7; }
   .b-conflict { background:#991b1b; color:#fecaca; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(290px, 1fr)); gap:14px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:14px; }
   .card { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:12px 14px; }
   .card-hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; font-weight:700; font-size:13px; }
-  .kv { display:flex; justify-content:space-between; font-size:11px; padding:3px 0; color:#cbd5e1; }
-  .kv span:first-child { color:#94a3b8; }
+  .kv { display:flex; justify-content:space-between; align-items:center; font-size:11px; padding:3px 0; color:#cbd5e1; gap:8px; }
+  .kv span:first-child { color:#94a3b8; white-space:nowrap; }
+  .kv span:last-child { text-align:right; }
+  .env-box { background:#0f172a; border:1px solid #1e293b; border-radius:6px; padding:6px 8px; margin:6px 0; }
+  .color-dot { display:inline-block; width:10px; height:10px; border-radius:50%; border:1px solid #64748b; margin-right:5px; vertical-align:middle; }
   .steady-txt { color:#34d399; font-weight:600; }
   .cooldown-txt { color:#fbbf24; font-weight:600; }
   .move-txt { color:#fbbf24; font-weight:700; }
@@ -452,7 +454,7 @@ DASHBOARD_HTML = """<!doctype html>
     </thead>
     <tbody id="mod-rows"></tbody>
   </table>
-  <h2 style="font-size:14px;margin:0 0 10px 0;color:#cbd5e1;">Room Context Vectors, Cosine Similarity & Device Settings</h2>
+  <h2 style="font-size:14px;margin:0 0 10px 0;color:#cbd5e1;">Room Context Vectors, Cosine Similarity & Environment Control</h2>
   <div class="cards" id="room-cards"></div>
 
 <script>
@@ -575,12 +577,18 @@ async function refresh() {
     const ew = (ctx.strategy_vectors || {})['Equality With Weight'] || [0,0,0,0];
     const cos = ctx.cosine_similarity || {};
     const srcTag = m.rm_temp_source === 'microbit' ? ' (micro:bit)' : '';
+    const colorHex = ctrl.color_hex || '#1e293b';
 
     return `<div class="card">
       <div class="card-hdr"><span>${m.middle_id} (${m.ip})</span>${badge}</div>
       <div class="kv"><span>Active MODs</span><span>${activeMods}</span></div>
       <div class="kv"><span>Room Temp / Crowdedness</span><span>${m.rm_temp_c}° C${srcTag} / ${crowd}</span></div>
-      <div class="kv"><span>AC Target / Device Setting</span><span>${ctrl.ac_target_temp_c ?? 22}°C / ${ctrl.device_setting ?? 'Standby'}</span></div>
+      <div class="kv"><span>AC Target / Emotion State</span><span>${ctrl.ac_target_temp_c ?? 22}°C / <strong>${ctrl.device_setting ?? 'Standby'}</strong></span></div>
+      <div class="env-box">
+        <div class="kv"><span>Music (Loop)</span><span><strong>${ctrl.music ?? 'None (Standby)'}</strong></span></div>
+        <div class="kv"><span>Color (Projector)</span><span><span class="color-dot" style="background:${colorHex}"></span><strong>${ctrl.color ?? 'Off'}</strong></span></div>
+        <div class="kv"><span>Aroma</span><span><strong>${ctrl.aroma ?? 'Off'}</strong></span></div>
+      </div>
       <div class="kv"><span>Group Context (Eq+Wt)</span><span>[${ew.join(', ')}]</span></div>
       <div class="kv"><span>CosSim (Equality)</span><span>${cos.Equality ?? '-'}</span></div>
       <div class="kv"><span>CosSim (Eq With Weight)</span><span>${cos['Equality With Weight'] ?? '-'}</span></div>
@@ -857,3 +865,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+    
