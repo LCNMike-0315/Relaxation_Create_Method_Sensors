@@ -2,7 +2,8 @@
 # Middle-Layer Raspberry Pi Aggregator (3 Middle Pis: MID-01, MID-02, MID-03)
 # Reads live room temperature from connected BBC micro:bit via USB Serial,
 # receives from 0~10 dynamic Bottom Pis -> Computes Room Context Vectors, Cosine Similarities,
-# Conflict Detection, and Room Device/HVAC Controls -> Forwards to Top Pi immediately on state changes.
+# Conflict Detection, and stateful Room Environment Controls (Music, Color, Aroma, AC)
+# -> Forwards to Top Pi immediately on state changes.
 
 from __future__ import annotations
 
@@ -47,14 +48,122 @@ ROOM_CAPACITY = 10.0
 
 DEFAULT_RM_TEMP_C = float(os.getenv("RM_TEMP", "23.0"))
 
+# Emotion -> Multimodal Relaxation Presets
+ENVIRONMENT_PRESETS: dict[str, dict[str, str]] = {
+    "Anxiety": {
+        "music": "Concert Study in E flat Major",
+        "color": "Blue",
+        "color_hex": "#2563eb",
+        "aroma": "Woody",
+    },
+    "Displeasure": {
+        "music": "Wagner: Lohengrin Prelude to Act 3",
+        "color": "Green",
+        "color_hex": "#16a34a",
+        "aroma": "Citrus Mint",
+    },
+    "Anger": {
+        "music": "A Midsummer Night's Dream",
+        "color": "Yellow",
+        "color_hex": "#eab308",
+        "aroma": "Mixed (Woody + Citrus Mint)",
+    },
+    "Random": {
+        "music": "Random",
+        "color": "Random",
+        "color_hex": "#64748b",
+        "aroma": "Random",
+    },
+    "Standby": {
+        "music": "None (Standby)",
+        "color": "Off",
+        "color_hex": "#1e293b",
+        "aroma": "Off",
+    },
+}
+
 RECEIVED_HEADER = [
     "received_at", "middle_id", "module_id", "duration_s",
     "eda_peaks_2min", "mean_bpm", "resp_rate_min", "mean_temp_c",
     "adaptability_score"
 ]
 
+
+class RoomEnvironmentController:
+    """
+    Holds the active room environment command (music loop, projector color, aroma, AC)
+    and triggers updates only when the target command changes.
+    Currently runs in dashboard-only mode; device hooks can be attached later.
+    """
+
+    def __init__(self):
+        self._last_key: tuple[str, float] | None = None
+        self._last_changed_at: str = datetime.now().isoformat(timespec="seconds")
+        self._current_ctrl: dict = self._build_payload("Standby", 25.0, changed=False)
+
+    def _build_payload(self, setting: str, ac_target: float, changed: bool) -> dict:
+        preset = ENVIRONMENT_PRESETS.get(setting, ENVIRONMENT_PRESETS["Standby"])
+        return {
+            "device_setting": setting,
+            "ac_target_temp_c": ac_target,
+            "music": preset["music"],
+            "color": preset["color"],
+            "color_hex": preset["color_hex"],
+            "aroma": preset["aroma"],
+            "updated_at": self._last_changed_at,
+            "command_changed": changed,
+        }
+
+    def evaluate(self, state_vector: list[float], current_temp_c: float, has_active_data: bool) -> dict:
+        emo_vec = state_vector[:3]
+        max_emo = max(emo_vec) if emo_vec else 0.0
+        dom_idx = emo_vec.index(max_emo) if emo_vec else 0
+
+        if not has_active_data:
+            emotion_setting = "Standby"
+        elif max_emo > EMOTION_CONTROL_THRESHOLD:
+            emotion_map = {0: "Anxiety", 1: "Displeasure", 2: "Anger"}
+            emotion_setting = emotion_map.get(dom_idx, "Random")
+        else:
+            emotion_setting = "Random"
+
+        target_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
+        cmd_key = (emotion_setting, target_temp)
+        changed = cmd_key != self._last_key
+
+        if changed:
+            self._last_key = cmd_key
+            self._last_changed_at = datetime.now().isoformat(timespec="seconds")
+            self._current_ctrl = self._build_payload(emotion_setting, target_temp, changed=True)
+            print(
+                f"[{MIDDLE_ID}] Env Command -> State={emotion_setting} | "
+                f"Music='{self._current_ctrl['music']}' | "
+                f"Color={self._current_ctrl['color']} | "
+                f"Aroma={self._current_ctrl['aroma']} | AC={target_temp}°C"
+            )
+            self._dispatch_hardware_hooks(self._current_ctrl)
+        else:
+            self._current_ctrl = self._build_payload(emotion_setting, target_temp, changed=False)
+
+        return dict(self._current_ctrl)
+
+    def _dispatch_hardware_hooks(self, ctrl: dict):
+        # Dashboard-only mode for now.
+        # Future hardware integration points:
+        # 1. Speaker loop: start/switch looping audio file for ctrl["music"] until next command
+        # 2. Projector color: display solid ctrl["color_hex"] until next command
+        # 3. Aroma diffuser: switch aroma output for ctrl["aroma"]
+        pass
+
+    def reset(self):
+        self._last_key = None
+        self._last_changed_at = datetime.now().isoformat(timespec="seconds")
+        self._current_ctrl = self._build_payload("Standby", 25.0, changed=False)
+
+
 state_lock = threading.Lock()
 active_nodes: dict[str, dict] = {}
+env_controller = RoomEnvironmentController()
 latest_rm_temp_c: float = DEFAULT_RM_TEMP_C
 latest_rm_temp_source: str = "default"
 latest_rm_temp_ts: float = 0.0
@@ -110,21 +219,8 @@ def cosine_similarity(v1: list[float], v2: list[float]) -> float:
     return dot / (n1 * n2) if (n1 > 0 and n2 > 0) else 0.0
 
 
-def control_room_devices(state_vector: list[float], current_temp_c: float) -> dict:
-    emo_vec = state_vector[:3]
-    max_emo = max(emo_vec) if emo_vec else 0.0
-    dom_idx = emo_vec.index(max_emo) if emo_vec else 0
-
-    emotion_setting = "Random"
-    if max_emo > EMOTION_CONTROL_THRESHOLD:
-        emotion_map = {0: "Anxiety", 1: "Displeasure", 2: "Anger"}
-        emotion_setting = emotion_map.get(dom_idx, "Random")
-
-    target_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
-    return {
-        "device_setting": emotion_setting,
-        "ac_target_temp_c": target_temp,
-    }
+def control_room_devices(state_vector: list[float], current_temp_c: float, has_active_data: bool = True) -> dict:
+    return env_controller.evaluate(state_vector, current_temp_c, has_active_data=has_active_data)
 
 
 def compute_room_context_locked(rm_temp_c: float) -> dict:
@@ -161,7 +257,7 @@ def compute_room_context_locked(rm_temp_c: float) -> dict:
             "conflict_outlier": None,
             "priority_weights": {},
             "fairness_target": None,
-            "room_control": control_room_devices(zero_vec, rm_temp_c),
+            "room_control": control_room_devices(zero_vec, rm_temp_c, has_active_data=False),
         }
 
     n = len(ids_with_vecs)
@@ -203,7 +299,11 @@ def compute_room_context_locked(rm_temp_c: float) -> dict:
         if sum(group_emo_sum) > 0 and sim < COS_SIM_CONFLICT_THRESHOLD:
             conflict_detected = True
 
-    room_control = control_room_devices(strategy_vectors["Equality With Weight"], rm_temp_c)
+    room_control = control_room_devices(
+        strategy_vectors["Equality With Weight"],
+        rm_temp_c,
+        has_active_data=True,
+    )
 
     priority_weights = {
         pid: round(pri_eq_weight[idx], 3)
@@ -390,6 +490,7 @@ def reset_middle_and_bottoms() -> dict:
         bottom_targets = {mid: info["ip"] for mid, info in active_nodes.items()}
         for info in active_nodes.values():
             info["latest_reading"] = None
+        env_controller.reset()
 
     if OUT_DIR.exists():
         for item in OUT_DIR.iterdir():
@@ -465,6 +566,86 @@ def ble_scanner_worker(stop_event: threading.Event):
         pass
 
 
+MIDDLE_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Room Environment Control — Middle Node</title>
+<style>
+  body { background:#0b1120; color:#e2e8f0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; margin:0; padding:24px; }
+  h1 { font-size:20px; margin:0 0 6px 0; }
+  .sub { font-size:12px; color:#94a3b8; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:14px; max-width:960px; }
+  .card { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px; }
+  .lbl { font-size:11px; text-transform:uppercase; letter-spacing:0.05em; color:#94a3b8; margin-bottom:6px; }
+  .val { font-size:18px; font-weight:700; color:#f8fafc; display:flex; align-items:center; gap:10px; }
+  .swatch { width:20px; height:20px; border-radius:6px; border:1px solid #475569; display:inline-block; }
+  .meta { margin-top:18px; font-size:12px; color:#94a3b8; }
+  a { color:#60a5fa; text-decoration:none; }
+</style>
+</head>
+<body>
+  <h1 id="title">Middle Node — Room Environment Control</h1>
+  <div class="sub" id="sub">Loading...</div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Emotion Mode / State</div><div class="val" id="mode">-</div></div>
+    <div class="card"><div class="lbl">Speaker (Looping Music)</div><div class="val" id="music">-</div></div>
+    <div class="card"><div class="lbl">Projector / LED Color</div><div class="val" id="color">-</div></div>
+    <div class="card"><div class="lbl">Aroma Diffuser</div><div class="val" id="aroma">-</div></div>
+    <div class="card"><div class="lbl">Room Temp / AC Target</div><div class="val" id="temp">-</div></div>
+    <div class="card"><div class="lbl">Active Participants</div><div class="val" id="mods">-</div></div>
+  </div>
+  <div class="meta">Projector Fullscreen Color View: <a href="/projector" target="_blank">/projector</a></div>
+<script>
+async function refresh() {
+  const res = await fetch('/api/status');
+  const d = await res.json();
+  const ctx = d.context_analysis || {};
+  const ctrl = ctx.room_control || {};
+  document.getElementById('title').textContent = `${d.middle_id} — Room Environment Control`;
+  document.getElementById('sub').textContent = `Last command change: ${ctrl.updated_at || '-'} | Conflict: ${ctx.conflict_detected ? 'YES (' + ctx.conflict_outlier + ')' : 'No'}`;
+  document.getElementById('mode').textContent = ctrl.device_setting || 'Standby';
+  document.getElementById('music').textContent = ctrl.music || 'None (Standby)';
+  document.getElementById('color').innerHTML = `<span class="swatch" style="background:${ctrl.color_hex || '#1e293b'}"></span><span>${ctrl.color || 'Off'}</span>`;
+  document.getElementById('aroma').textContent = ctrl.aroma || 'Off';
+  const src = d.rm_temp_source === 'microbit' ? ' (micro:bit)' : '';
+  document.getElementById('temp').textContent = `${d.rm_temp_c}°C${src} → AC ${ctrl.ac_target_temp_c ?? 22}°C`;
+  document.getElementById('mods').textContent = (d.active_module_ids && d.active_module_ids.length) ? d.active_module_ids.join(', ') : 'None';
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""
+
+PROJECTOR_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Projector Color Output</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#1e293b; transition:background-color 0.8s ease; }
+</style>
+</head>
+<body>
+<script>
+async function pollColor() {
+  try {
+    const res = await fetch('/api/status');
+    const d = await res.json();
+    const ctrl = (d.context_analysis || {}).room_control || {};
+    document.body.style.backgroundColor = ctrl.color_hex || '#1e293b';
+  } catch (e) {}
+}
+pollColor();
+setInterval(pollColor, 1500);
+</script>
+</body>
+</html>
+"""
+
+
 class MiddleHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args):
         return
@@ -477,8 +658,20 @@ class MiddleHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_html(self, html: str):
+        raw = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_GET(self):
-        if self.path == "/api/status":
+        if self.path == "/":
+            self._send_html(MIDDLE_DASHBOARD_HTML)
+        elif self.path == "/projector":
+            self._send_html(PROJECTOR_HTML)
+        elif self.path == "/api/status":
             with state_lock:
                 packet = build_group_packet_locked(event_type="status_query")
             self._send_json(200, packet)
