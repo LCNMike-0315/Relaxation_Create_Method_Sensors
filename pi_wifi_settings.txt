@@ -1,0 +1,47 @@
+nano /etc/netplan/50-cloud-init.yaml
+
+
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: true
+      optional: true
+  wifis:
+    wlan0:
+      dhcp4: true
+      optional: true
+      access-points:
+        "MUSIC":
+          password: "Music19p"
+
+sudo chmod 600 /etc/netplan/50-cloud-init.yaml
+
+sudo netplan apply <- on Pi
+
+
+nano /etc/netplan/50-cloud-init.yaml
+
+
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: true
+      optional: true
+  wifis:
+    wlan0:
+      dhcp4: false
+      addresses:
+        - <TOP-WIFI-IP>/16
+      routes:
+        - to: default
+          via: 10.37.255.254
+      nameservers:
+        addresses: [8.8.8.8, 1.1.1.1]
+      access-points:
+        "MUSIC":
+          password: "Music19p"
+		  
+		  
+sudo netplan apply && sudo reboot <- on Pi

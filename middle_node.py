@@ -3,7 +3,7 @@
 # Reads live room temperature from connected BBC micro:bit via USB Serial,
 # receives from 0~10 dynamic Bottom Pis -> Computes Room Context Vectors, Cosine Similarities,
 # Conflict Detection, and stateful Room Environment Controls (Music, Color, Aroma, AC)
-# -> Forwards to Top Pi immediately on state changes.
+# -> Forwards to Top Pi immediately on state changes, and relays capture commands from Top -> Bottom Pis.
 
 from __future__ import annotations
 
@@ -428,6 +428,55 @@ def forward_to_top(packet: dict) -> bool:
     return post_json(f"{top_url}/api/middle", packet)
 
 
+def relay_capture_to_bottoms(cmd_payload: dict) -> dict:
+    """Relays Top Pi's capture command immediately to all connected Bottom Pis (Middle Pi does not count time)."""
+    with state_lock:
+        prune_stale_nodes_locked(time.time())
+        targets = {mid: info["ip"] for mid, info in sorted(active_nodes.items())}
+
+    forward_body = {
+        "command_id": cmd_payload.get("command_id"),
+        "top_id": cmd_payload.get("top_id", ""),
+        "middle_id": MIDDLE_ID,
+        "source": cmd_payload.get("source", "top_command"),
+        "issued_at": cmd_payload.get("issued_at", datetime.now().isoformat(timespec="seconds")),
+    }
+
+    triggered = []
+    unreachable = []
+    res_lock = threading.Lock()
+
+    def _send_to_mod(mod_id: str, b_ip: str):
+        ok = post_json(f"http://{b_ip}:{BOTTOM_CONTROL_PORT}/api/trigger_capture", forward_body, timeout=3.0)
+        with res_lock:
+            if ok:
+                triggered.append(mod_id)
+            else:
+                unreachable.append(mod_id)
+
+    threads = [
+        threading.Thread(target=_send_to_mod, args=(mod_id, b_ip), daemon=True)
+        for mod_id, b_ip in targets.items()
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=4.0)
+
+    triggered.sort()
+    unreachable.sort()
+    print(
+        f"[{MIDDLE_ID}] Capture Command #{forward_body['command_id']} ({forward_body['source']}) "
+        f"-> Triggered: {triggered} | Unreachable: {unreachable}"
+    )
+    return {
+        "ok": True,
+        "middle_id": MIDDLE_ID,
+        "triggered_modules": triggered,
+        "unreachable_modules": unreachable,
+    }
+
+
 def microbit_serial_worker(stop_event: threading.Event):
     global latest_rm_temp_c, latest_rm_temp_source, latest_rm_temp_ts
     try:
@@ -688,6 +737,11 @@ class MiddleHandler(BaseHTTPRequestHandler):
 
         client_ip = self.client_address[0]
         now = time.time()
+
+        if self.path == "/api/trigger_capture":
+            res = relay_capture_to_bottoms(data)
+            self._send_json(200, res)
+            return
 
         if self.path == "/api/reset":
             res = reset_middle_and_bottoms()

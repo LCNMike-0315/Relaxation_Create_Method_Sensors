@@ -1,0 +1,64 @@
+NODE_ID="mod-08"
+
+sudo hostnamectl set-hostname "$NODE_ID"
+sudo sed -i "s/\(127\.0\.1\.1[[:space:]]*\).*/\1$NODE_ID/" /etc/hosts
+grep -q "$NODE_ID" /etc/hosts || echo "127.0.1.1	$NODE_ID" | sudo tee -a /etc/hosts >/dev/null
+sudo rm -f /etc/machine-id /var/lib/dbus/machine-id && sudo systemd-machine-id-setup && sudo ln -sf /etc/machine-id /var/lib/dbus/machine-id
+
+sudo systemctl stop ModemManager 2>/dev/null || true
+sudo systemctl disable ModemManager 2>/dev/null || true
+sudo apt-get update && sudo apt-get install -y git python3-serial python3-opencv python3-numpy rfkill iw bluez openssh-server
+sudo systemctl enable --now ssh
+sudo iw dev wlan0 set power_save off 2>/dev/null || true
+
+sudo rm -rf /root/vital_module
+sudo git clone https://github.com/LCNMike-0315/Relaxation_Create_Method_Sensors.git /root/vital_module
+
+sudo python3 - <<'EOF'
+from pathlib import Path
+p = Path("/root/vital_module/module_node.py")
+txt = p.read_text(encoding="utf-8")
+txt = txt.replace('{"mod_id": MODULE_ID}', '{"module_id": MODULE_ID}')
+txt = txt.replace('/api/route?', '/api/directory?')
+txt = txt.replace('res.get("mid_id", "UNKNOWN")', 'res.get("assigned_room", "UNKNOWN")')
+txt = txt.replace('res.get("move_recommendation")', 'res.get("recommendation")')
+if '["btmgmt", "advertising", "on"]' not in txt and '["btmgmt", "name", MODULE_ID],' in txt:
+    txt = txt.replace('["btmgmt", "name", MODULE_ID],', '["btmgmt", "name", MODULE_ID],\n            ["btmgmt", "advertising", "on"],', 1)
+p.write_text(txt, encoding="utf-8")
+print("Patched module_node.py OK")
+EOF
+
+echo "http://10.37.23.195:8000" | sudo tee /root/vital_module/top_url.txt >/dev/null
+sudo rm -f /root/vital_module/middle_url.txt
+
+sudo tee /etc/systemd/system/vital-node.service >/dev/null <<'EOF'
+[Unit]
+Description=Vital Cluster Bottom Sensor Node
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/vital_module
+ExecStartPre=-/usr/sbin/iw dev wlan0 set power_save off
+ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+ExecStartPre=/bin/systemctl restart bluetooth
+ExecStartPre=/bin/sleep 2
+ExecStart=/usr/bin/python3 -u /root/vital_module/module_node.py
+ExecStartPost=-/bin/sh -c "sleep 3 && /usr/bin/btmgmt advertising on"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now vital-node
+
+
+sleep 5
+sudo systemctl status vital-node --no-pager -n 10
+sudo btmgmt info | grep -E "settings|name"
+curl -s http://10.37.23.195:8000/api/state | python3 -c "import sys,json; p=json.load(sys.stdin)['participants']; print({k: (v['ip'], v['online'], v['assigned_room'], v['ble_signals']) for k,v in sorted(p.items())})"

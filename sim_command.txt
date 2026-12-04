@@ -1,0 +1,32 @@
+curl -s http://10.37.23.195:8000/api/status | python3 -c '
+import json, subprocess, sys, urllib.request
+
+top = json.load(sys.stdin)
+targets = []
+for mid, url in sorted(top.get("directory", {}).items()):
+    try:
+        with urllib.request.urlopen(f"{url}/api/status", timeout=3) as resp:
+            m_info = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"WARN {mid} ({url}): {e}")
+        continue
+    for mod, b_info in sorted(m_info.get("bottom_nodes", {}).items()):
+        if not b_info.get("sim_mode"):
+            print(f"SKIP {mod} ({mid}): hardware micro:bit attached")
+            continue
+        if b_info.get("is_recording"):
+            print(f"BUSY {mod} ({mid}): already recording")
+            continue
+        host = b_info.get("ip") or f"{mod.lower()}.local"
+        targets.append((mod, mid, host))
+
+if not targets:
+    print("No idle micro:bit-free MOD nodes found.")
+
+for mod, mid, host in targets:
+    out = subprocess.run(
+        ["curl", "-s", "-m", "3", "-X", "POST", f"http://{host}:8002/start"],
+        capture_output=True, text=True
+    )
+    print(f"START {mod} ({mid} @ {host}): {out.stdout.strip() or out.stderr.strip()}")
+'

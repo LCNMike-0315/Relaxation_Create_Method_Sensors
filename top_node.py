@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Top-Layer Cluster Coordinator & Dynamic Room Router (1 Top Pi <- 1~3 Middle Pis <- 0~10 Bottom Pis each)
 # Aggregates room context vectors, tracks BLE proximity across rooms, recommends participant moves
-# with a round-based post-move cooldown filter, logs experiment CSVs, and serves /rooms UI.
+# with a round-based post-move cooldown filter, triggers synchronized 20-minute capture commands down to
+# Middle Pis -> Bottom Pis, logs experiment CSVs, and serves /rooms UI.
 
 from __future__ import annotations
 
@@ -31,6 +32,9 @@ BOTTOM_STALE_S = float(os.getenv("BOTTOM_STALE_S", "30.0"))
 BLE_STALE_S = float(os.getenv("BLE_STALE_S", "20.0"))
 AUTO_BLE_INTERVAL_S = float(os.getenv("AUTO_BLE_INTERVAL_S", "15.0"))
 BLE_HYSTERESIS_DBM = float(os.getenv("BLE_HYSTERESIS_DBM", "4.0"))
+
+# Top Pi is the ONLY node that counts the 20-minute capture interval (1200s)
+CAPTURE_INTERVAL_S = float(os.getenv("CAPTURE_INTERVAL_S", "1200.0"))
 
 # Post-move cooldown filter: suppress repeat move suggestions for N capture rounds
 MOVE_COOLDOWN_ROUNDS = int(os.getenv("MOVE_COOLDOWN_ROUNDS", "3"))
@@ -119,6 +123,17 @@ participants: dict[str, dict] = {}
 ble_table: dict[str, dict[str, dict]] = {}  # mod_id -> mid_id -> {"rssi": float, "ts": float}
 move_cooldown = MoveCooldownTracker()
 
+# Master 20-minute scheduler state (only Top Pi counts time)
+capture_command_seq: int = 0
+last_capture_cmd_ts: float = time.time()
+next_capture_cmd_ts: float = last_capture_cmd_ts + CAPTURE_INTERVAL_S
+last_capture_cmd_info: dict = {
+    "command_id": 0,
+    "source": "init",
+    "issued_at": None,
+    "middle_results": {},
+}
+
 
 def post_json(url: str, payload: dict, timeout: float = 3.0) -> bool:
     data = json.dumps(payload).encode("utf-8")
@@ -133,6 +148,23 @@ def post_json(url: str, payload: dict, timeout: float = 3.0) -> bool:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
+
+
+def post_json_with_response(url: str, payload: dict, timeout: float = 4.0) -> tuple[bool, dict]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            return (200 <= resp.status < 300), (parsed if isinstance(parsed, dict) else {})
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return False, {}
 
 
 def append_event_csv(row: dict):
@@ -155,6 +187,86 @@ def append_event_csv(row: dict):
         if not file_exists:
             writer.writeheader()
         writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def dispatch_capture_command(source: str = "scheduled_20min") -> dict:
+    """Issues a synchronized capture command from Top Pi -> all Middle Pis -> all Bottom Pis."""
+    global capture_command_seq, last_capture_cmd_ts, next_capture_cmd_ts, last_capture_cmd_info
+    now = time.time()
+    issued_iso = datetime.now().isoformat(timespec="seconds")
+
+    with state_lock:
+        capture_command_seq += 1
+        cmd_id = capture_command_seq
+        last_capture_cmd_ts = now
+        next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
+        targets = {
+            mid_id: m["url"]
+            for mid_id, m in sorted(middle_nodes.items())
+            if m.get("url")
+        }
+
+    cmd_payload = {
+        "command_id": cmd_id,
+        "top_id": TOP_ID,
+        "source": source,
+        "issued_at": issued_iso,
+    }
+
+    results: dict[str, dict] = {}
+    res_lock = threading.Lock()
+
+    def _notify_middle(mid_id: str, url: str):
+        ok, resp = post_json_with_response(f"{url}/api/trigger_capture", cmd_payload, timeout=4.0)
+        with res_lock:
+            results[mid_id] = {
+                "ok": ok,
+                "triggered_modules": resp.get("triggered_modules", []),
+                "unreachable_modules": resp.get("unreachable_modules", []),
+            }
+
+    threads = [
+        threading.Thread(target=_notify_middle, args=(mid_id, url), daemon=True)
+        for mid_id, url in targets.items()
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    info = {
+        "command_id": cmd_id,
+        "source": source,
+        "issued_at": issued_iso,
+        "middle_results": results,
+    }
+    with state_lock:
+        last_capture_cmd_info = info
+
+    append_event_csv(
+        {
+            "timestamp": issued_iso,
+            "event": "trigger_capture",
+            "middle_id": ",".join(sorted(targets.keys())) if targets else "NONE",
+            "reason": f"Command #{cmd_id} ({source}) -> {json.dumps(results, ensure_ascii=False)}",
+        }
+    )
+    print(
+        f"[{TOP_ID}] Dispatched Capture Command #{cmd_id} ({source}) -> "
+        f"{len(targets)} Middle Pi(s): {results}"
+    )
+    return info
+
+
+def scheduled_capture_worker(stop_event: threading.Event):
+    """Master 20-minute clock on Top Pi (Middle and Module nodes do not count time)."""
+    while not stop_event.is_set():
+        now = time.time()
+        with state_lock:
+            due = now >= next_capture_cmd_ts
+        if due:
+            dispatch_capture_command(source="scheduled_20min")
+        stop_event.wait(1.0)
 
 
 def ensure_participant_locked(mod_id: str) -> dict:
@@ -365,11 +477,18 @@ def build_cluster_snapshot_locked() -> dict:
         }
 
     directory = {mid_id: m["url"] for mid_id, m in mids_out.items() if m.get("url")}
+    remaining_s = max(0.0, round(next_capture_cmd_ts - now, 1))
 
     return {
         "top_id": TOP_ID,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "cooldown_config": {"rounds": MOVE_COOLDOWN_ROUNDS},
+        "capture_scheduler": {
+            "interval_s": CAPTURE_INTERVAL_S,
+            "next_in_s": remaining_s,
+            "command_seq": capture_command_seq,
+            "last_command": last_capture_cmd_info,
+        },
         "recording_now": recording_now,
         "directory": directory,
         "middle_nodes": mids_out,
@@ -396,6 +515,7 @@ DASHBOARD_HTML = """<!doctype html>
   .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px; }
   button { border:none; border-radius:6px; padding:7px 13px; font-weight:600; font-size:12px; cursor:pointer; color:#fff; }
   .btn-purple { background:#7c3aed; }
+  .btn-cyan { background:#0284c7; }
   .btn-green { background:#059669; }
   .btn-red { background:#dc2626; }
   .btn-blue { background:#2563eb; padding:5px 9px; font-size:11px; }
@@ -404,6 +524,7 @@ DASHBOARD_HTML = """<!doctype html>
   .btn-dim { opacity:0.55; }
   .pills { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; font-size:11px; }
   .pill { background:#1e293b; border:1px solid #334155; border-radius:999px; padding:4px 10px; color:#cbd5e1; }
+  .pill-timer { background:#0c4a6e; border-color:#0284c7; color:#e0f2fe; font-weight:600; }
   table { width:100%; border-collapse:collapse; background:#111827; border:1px solid #1f2937; border-radius:8px; overflow:hidden; font-size:12px; margin-bottom:20px; }
   th { background:#1e293b; color:#94a3b8; text-align:left; padding:9px 10px; font-size:11px; border-bottom:1px solid #334155; }
   td { padding:10px; border-bottom:1px solid #1f2937; vertical-align:middle; }
@@ -431,8 +552,9 @@ DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
   <h1>Dynamic Room Router & Context Control</h1>
-  <div class="sub" id="subline">Timer automatically checks closest room every 15s when in AUTO (BLE) mode (locked during recording).</div>
+  <div class="sub" id="subline">Top Pi commands Middle -> Module every 20 mins (+ user Button A anytime).</div>
   <div class="toolbar">
+    <button class="btn-cyan" onclick="postAction('/api/trigger_capture', {})">Trigger Capture Now (All Rooms)</button>
     <button class="btn-purple" onclick="postAction('/api/check_closest', {})">Check Closest Now</button>
     <button class="btn-green" onclick="window.location='/api/export_zip'">Download All Experiment Data (.ZIP)</button>
     <button class="btn-red" onclick="resetAll()">Initialize (Clear All Data)</button>
@@ -458,6 +580,17 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="cards" id="room-cards"></div>
 
 <script>
+let schedBaseRem = 1200;
+let schedFetchedAt = Date.now();
+let schedSeq = 0;
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
 async function postAction(url, body) {
   await fetch(url, {
     method: 'POST',
@@ -495,7 +628,7 @@ function fmtAdapt(r, priMap, modId) {
   const z = Array.isArray(r.norm_vec) ? '[' + r.norm_vec.map(v => Number(v).toFixed(2)).join(', ') + ']' : '-';
   return `<div>Score: ${sc} | Pri: ${pri}</div><div class="muted">Z: ${z}</div>`;
 }
-function tickRecordingTimers() {
+function tickTimers() {
   const nowMs = Date.now();
   document.querySelectorAll('.b-rec[data-rec-base]').forEach(el => {
     const base = Number(el.getAttribute('data-rec-base') || 0);
@@ -503,6 +636,11 @@ function tickRecordingTimers() {
     const sec = Math.max(0, Math.floor(base + (nowMs - fetched) / 1000));
     el.textContent = `Recording (${sec}s)`;
   });
+  const timerPill = document.getElementById('next-cap-pill');
+  if (timerPill) {
+    const rem = Math.max(0, schedBaseRem - (nowMs - schedFetchedAt) / 1000);
+    timerPill.textContent = `Next 20m Capture Cmd (#${schedSeq + 1}): ${fmtCountdown(rem)}`;
+  }
 }
 async function refresh() {
   const res = await fetch('/api/state');
@@ -511,15 +649,22 @@ async function refresh() {
   const mids = Object.values(data.middle_nodes || {});
   const mods = Object.values(data.participants || {});
   const cd = data.cooldown_config || {rounds: 3};
+  const sched = data.capture_scheduler || {interval_s: 1200, next_in_s: 1200, command_seq: 0};
 
+  schedBaseRem = Number(sched.next_in_s || 0);
+  schedFetchedAt = fetchedAtMs;
+  schedSeq = Number(sched.command_seq || 0);
+
+  const mins = Math.round(Number(sched.interval_s || 1200) / 60);
   document.getElementById('subline').textContent =
-    `Timer checks closest room every 15s in AUTO (BLE) mode (locked during recording). Post-move cooldown: ${cd.rounds} rounds.`;
+    `Master 20m clock on Top Pi (every ${mins} min -> Middle -> Module; user Button A also allowed anytime). Cooldown: ${cd.rounds} rounds.`;
 
   const pills = mids.map(m =>
     `<span class="pill">${m.middle_id}: ${m.ip} (${m.active_bottom_count} active)</span>`
   );
   const recTxt = (data.recording_now && data.recording_now.length) ? data.recording_now.join(', ') : 'None';
   pills.push(`<span class="pill">Recording Now: ${recTxt}</span>`);
+  pills.push(`<span class="pill pill-timer" id="next-cap-pill">Next 20m Capture Cmd (#${schedSeq + 1}): ${fmtCountdown(schedBaseRem)}</span>`);
   document.getElementById('pills').innerHTML = pills.join('');
 
   const midIds = mids.map(m => m.middle_id);
@@ -599,7 +744,7 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 2000);
-setInterval(tickRecordingTimers, 1000);
+setInterval(tickTimers, 1000);
 </script>
 </body>
 </html>
@@ -684,6 +829,7 @@ class TopHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
+        global last_capture_cmd_ts, next_capture_cmd_ts
         length = int(self.headers.get("Content-Length", "0"))
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
@@ -693,6 +839,12 @@ class TopHandler(BaseHTTPRequestHandler):
 
         client_ip = self.client_address[0]
         now = time.time()
+
+        if self.path == "/api/trigger_capture":
+            source = str(payload.get("source") or "manual_top").strip()
+            info = dispatch_capture_command(source=source)
+            self._send_json(200, {"ok": True, **info})
+            return
 
         if self.path == "/api/ble_scan":
             mid_id = str(payload.get("middle_id", "")).strip().upper()
@@ -836,6 +988,8 @@ class TopHandler(BaseHTTPRequestHandler):
                     p["recording_started_at"] = None
                     p["recording_elapsed_s"] = 0.0
                 move_cooldown.clear()
+                last_capture_cmd_ts = now
+                next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
             for url in mid_urls:
                 post_json(f"{url}/api/reset", {}, timeout=2.5)
             self._send_json(200, {"ok": True})
@@ -848,11 +1002,12 @@ def main():
     OUT_DIR.mkdir(exist_ok=True)
     stop_event = threading.Event()
     threading.Thread(target=auto_ble_worker, args=(stop_event,), daemon=True).start()
+    threading.Thread(target=scheduled_capture_worker, args=(stop_event,), daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), TopHandler)
     print(
         f"[{TOP_ID}] Top Cluster Coordinator listening on 0.0.0.0:{LISTEN_PORT} "
-        f"(Move cooldown: {MOVE_COOLDOWN_ROUNDS} rounds)"
+        f"(20m capture interval: {CAPTURE_INTERVAL_S}s | Move cooldown: {MOVE_COOLDOWN_ROUNDS} rounds)"
     )
     try:
         server.serve_forever()
@@ -865,5 +1020,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-    

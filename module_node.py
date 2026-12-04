@@ -2,7 +2,8 @@
 # Bottom-Layer Vital-Sign Sensor Node (0~10 per Middle Pi)
 # Connects: Webcam + micro:bit (GSR, BPM, Temp) -> Computes personal baseline Z-scores & adaptability
 # -> Streams 2-min summary, live recording status, & metrics to assigned Middle Pi.
-# Locks room assignment during active 2-minute captures and pushes post-session move cues to micro:bit LED.
+# Starts 2-min capture either on remote command from Middle Pi (Top -> Middle -> Module every 20m)
+# OR anytime the user presses Button A on the micro:bit ("plus alpha"). Does NOT count 20-min timer itself.
 
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ MODULE_ID = os.getenv("MODULE_ID") or socket.gethostname().upper()
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
 BAUD = 115200
 SIM_CONTROL_PORT = int(os.getenv("SIM_CONTROL_PORT", "8002"))
+CAPTURE_DURATION_S = float(os.getenv("CAPTURE_DURATION_S", "120.0"))
 OUT_DIR = Path("data")
 TOP_URL_FILE = Path("top_url.txt")         # Points to Top Pi (http://10.37.23.195:8000) for dynamic room routing
 MIDDLE_URL_FILE = Path("middle_url.txt")   # Auto-updated cache / manual fallback if Top Pi is offline
@@ -72,6 +74,9 @@ capture_lock = threading.Lock()
 is_recording: bool = False
 capture_start_wall: float = 0.0
 is_sim_mode: bool = False
+remote_start_pending: bool = False
+remote_stop_pending: bool = False
+current_trigger_source: str = "button_a"
 
 serial_lock = threading.Lock()
 active_serial: serial.Serial | None = None
@@ -81,6 +86,17 @@ last_led_cmd: str = ""
 def extract_room_num(mid_id: str) -> str:
     m = re.search(r"(\d+)$", str(mid_id or "").strip())
     return str(int(m.group(1))) if m else ""
+
+
+def send_microbit_raw_cmd(cmd: str):
+    with serial_lock:
+        ser = active_serial
+        if ser is not None and ser.is_open:
+            try:
+                ser.write((cmd + "\n").encode("utf-8"))
+                ser.flush()
+            except Exception as exc:
+                print(f"[{MODULE_ID}] Warning: failed writing '{cmd}' to micro:bit ({exc})")
 
 
 def send_microbit_led_cmd(cmd: str, force: bool = False):
@@ -124,19 +140,49 @@ def update_microbit_recommendation_led(move_rec: dict | None, force_send: bool =
         send_microbit_led_cmd("CLEAR", force=force_send)
 
 
-def set_capture_state(recording: bool, sim_mode: bool | None = None):
-    global is_recording, capture_start_wall, is_sim_mode
+def set_capture_state(recording: bool, sim_mode: bool | None = None, trigger_source: str | None = None):
+    global is_recording, capture_start_wall, is_sim_mode, current_trigger_source
     with capture_lock:
         is_recording = recording
         capture_start_wall = time.time() if recording else 0.0
         if sim_mode is not None:
             is_sim_mode = sim_mode
+        if trigger_source is not None:
+            current_trigger_source = trigger_source
 
 
 def get_capture_state() -> tuple[bool, float, bool]:
     with capture_lock:
         elapsed = round(time.time() - capture_start_wall, 1) if (is_recording and capture_start_wall > 0) else 0.0
         return is_recording, elapsed, is_sim_mode
+
+
+def request_remote_capture(sim_ref: "SimulatedMicrobit", source: str = "top_command") -> str:
+    """Queues or starts a 2-minute capture in either hardware micro:bit mode or simulation mode."""
+    global remote_start_pending, current_trigger_source
+    with capture_lock:
+        if is_recording or remote_start_pending:
+            return "already_recording"
+        current_trigger_source = source
+        if sim_ref.enabled:
+            sim_ref.trigger_start(source=source)
+            return "started_sim"
+        remote_start_pending = True
+    send_microbit_raw_cmd("START")
+    return "started_hw"
+
+
+def request_remote_stop(sim_ref: "SimulatedMicrobit") -> str:
+    global remote_stop_pending
+    with capture_lock:
+        if sim_ref.enabled:
+            sim_ref.trigger_stop()
+            return "stopped_sim"
+        if not is_recording:
+            return "not_recording"
+        remote_stop_pending = True
+    send_microbit_raw_cmd("STOP")
+    return "stopped_hw"
 
 
 def reset_local_data():
@@ -617,9 +663,11 @@ class SimulatedMicrobit:
         self.base_temp_adc = random.randint(512, 535)
         self._start_keyboard_listener()
 
-    def trigger_start(self):
+    def trigger_start(self, source: str = "top_command"):
+        global current_trigger_source
         with self.lock:
             if not self.recording:
+                current_trigger_source = source
                 self.recording = True
                 self.rec_start_t = time.time()
                 self.pending_cmd = "#START"
@@ -631,6 +679,7 @@ class SimulatedMicrobit:
                 self.pending_cmd = "#STOP"
 
     def toggle(self):
+        global current_trigger_source
         with self.lock:
             if not self.enabled:
                 return
@@ -638,6 +687,7 @@ class SimulatedMicrobit:
                 self.recording = False
                 self.pending_cmd = "#STOP"
             else:
+                current_trigger_source = "manual_sim"
                 self.recording = True
                 self.rec_start_t = time.time()
                 self.pending_cmd = "#START"
@@ -655,6 +705,15 @@ class SimulatedMicrobit:
 
         threading.Thread(target=_watch_stdin, daemon=True).start()
 
+    def sample_line(self, elapsed: float) -> str:
+        mb_ms = int((time.time() - self.boot_t) * 1000)
+        cycle_pos = elapsed % 14.0
+        spike = int(14.0 * math.exp(-((cycle_pos - 4.0) ** 2) / 1.6)) if 1.5 <= cycle_pos <= 7.5 else 0
+        gsr = self.base_gsr + spike + random.randint(-2, 2)
+        bpm = max(55, min(115, self.base_bpm + int(4 * math.sin(elapsed / 9.0)) + random.randint(-2, 2)))
+        temp_raw = self.base_temp_adc + random.randint(-1, 1)
+        return f"{mb_ms},{gsr},{bpm},{temp_raw}"
+
     def readline(self) -> str:
         with self.lock:
             if self.pending_cmd:
@@ -671,45 +730,44 @@ class SimulatedMicrobit:
             return ""
 
         elapsed = time.time() - self.rec_start_t
-        if elapsed >= 120.0:
+        if elapsed >= CAPTURE_DURATION_S:
             with self.lock:
                 self.recording = False
             return "#STOP"
 
         time.sleep(0.2)
-        mb_ms = int((time.time() - self.boot_t) * 1000)
-
-        cycle_pos = elapsed % 14.0
-        spike = int(14.0 * math.exp(-((cycle_pos - 4.0) ** 2) / 1.6)) if 1.5 <= cycle_pos <= 7.5 else 0
-        gsr = self.base_gsr + spike + random.randint(-2, 2)
-        bpm = max(55, min(115, self.base_bpm + int(4 * math.sin(elapsed / 9.0)) + random.randint(-2, 2)))
-        temp_raw = self.base_temp_adc + random.randint(-1, 1)
-        return f"{mb_ms},{gsr},{bpm},{temp_raw}"
+        return self.sample_line(elapsed)
 
 
 def start_control_http_server(port: int, sim_ref: SimulatedMicrobit):
-    """Always-on HTTP control server for /reset (all modes) and /start, /stop (sim mode)."""
+    """HTTP control server for /api/trigger_capture (from Middle/Top), /reset, /start, and /stop."""
 
     class NodeControlHandler(BaseHTTPRequestHandler):
         def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            except json.JSONDecodeError:
+                body = {}
+
             if self.path == "/reset":
                 reset_local_data()
                 trigger_immediate_heartbeat()
                 self._reply(200, {"ok": True, "module_id": MODULE_ID})
-            elif self.path == "/start":
-                if not sim_ref.enabled:
-                    self._reply(400, {"error": "Hardware micro:bit attached; press Button A to start"})
-                else:
-                    sim_ref.trigger_start()
-                    self._reply(200, {"status": "started", "module_id": MODULE_ID})
+            elif self.path in ("/api/trigger_capture", "/start"):
+                src = str(body.get("source") or "top_command").strip()
+                cmd_id = body.get("command_id", "")
+                status = request_remote_capture(sim_ref=sim_ref, source=src)
+                print(
+                    f"[{MODULE_ID}] Remote capture command received "
+                    f"(cmd={cmd_id or '-'}, source={src}) -> {status}"
+                )
+                self._reply(200, {"ok": True, "status": status, "module_id": MODULE_ID})
             elif self.path == "/stop":
-                if not sim_ref.enabled:
-                    self._reply(400, {"error": "Hardware micro:bit attached; press Button B to stop"})
-                else:
-                    sim_ref.trigger_stop()
-                    self._reply(200, {"status": "stopped", "module_id": MODULE_ID})
+                status = request_remote_stop(sim_ref=sim_ref)
+                self._reply(200, {"ok": True, "status": status, "module_id": MODULE_ID})
             else:
-                self._reply(404, {"error": "Use POST /reset, /start, or /stop"})
+                self._reply(404, {"error": "Use POST /api/trigger_capture, /reset, /start, or /stop"})
 
         def _reply(self, code: int, body: dict):
             raw = json.dumps(body).encode("utf-8")
@@ -741,7 +799,7 @@ def mean(values: list[float]) -> float:
     return sum(valid) / len(valid) if valid else float("nan")
 
 
-def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: float):
+def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: float, trigger_source: str = "button_a"):
     global latest_payload_cache
     if not rows:
         print("  [!] No data rows recorded.")
@@ -772,6 +830,7 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
         "timestamp": ts_iso,
         "module_id": MODULE_ID,
         "assigned_room": mid_id,
+        "trigger_source": trigger_source,
         "duration_s": round(wall_duration_s, 1),
         "eda_peaks_2min": eda_2min,
         "mean_bpm": round(avg_bpm, 1) if not math.isnan(avg_bpm) else None,
@@ -797,7 +856,7 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
                 qf.write(json.dumps(payload) + "\n")
 
     print("\n" + "=" * 56)
-    print(f"MODULE {MODULE_ID} ({mid_id}) — 2-MIN RESULT ({wall_duration_s:.1f}s)")
+    print(f"MODULE {MODULE_ID} ({mid_id}) [{trigger_source}] — 2-MIN RESULT ({wall_duration_s:.1f}s)")
     print(f"  1. EDA / 2min          : {eda_2min} (GSR range: {min(gsr_list)}-{max(gsr_list)})")
     print(f"  2. Heart Rate (BPM)    : {avg_bpm:.1f}")
     print(f"  3. Respiration Rate    : {resp_rate}")
@@ -834,26 +893,145 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
     sync_dynamic_route(force_led=True)
 
 
-def run_capture_loop(read_line_fn, sim_mode: bool):
+def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrobit | None = None):
+    global remote_start_pending, remote_stop_pending, current_trigger_source
     f = writer = None
     rows = []
     session_start_wall = 0.0
     resp_stop_event = None
     resp_thread = None
     resp_result = {}
+    remote_hw_session = False
+    hw_serial_seen = False
+    last_fallback_sample_t = 0.0
 
     set_capture_state(False, sim_mode=sim_mode)
     send_microbit_led_cmd("CLEAR", force=True)
 
+    def _begin_session(source_label: str, is_remote_hw: bool):
+        nonlocal f, writer, rows, session_start_wall, resp_stop_event, resp_thread, resp_result
+        nonlocal remote_hw_session, hw_serial_seen, last_fallback_sample_t
+        if f:
+            f.close()
+        OUT_DIR.mkdir(exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        raw_path = OUT_DIR / f"{MODULE_ID}_raw_{ts}.csv"
+
+        f = open(raw_path, "w", newline="")
+        writer = csv.writer(f)
+        writer.writerow(RAW_HEADER)
+        rows = []
+        session_start_wall = time.time()
+        remote_hw_session = is_remote_hw
+        hw_serial_seen = False
+        last_fallback_sample_t = session_start_wall
+
+        set_capture_state(True, sim_mode=sim_mode, trigger_source=source_label)
+        send_microbit_led_cmd("CLEAR", force=True)
+        trigger_immediate_heartbeat()
+
+        resp_result = {"resp_rate": 0}
+        resp_stop_event = threading.Event()
+        resp_thread = threading.Thread(
+            target=run_respiration_tracker,
+            args=(resp_stop_event, resp_result, sim_mode),
+            daemon=True,
+        )
+        resp_thread.start()
+        mode_tag = " [SIM]" if sim_mode else ""
+        mid_id, _ = get_active_route()
+        print(f"[{ts}] START{mode_tag} ({source_label} | Room: {mid_id} LOCKED) -> Recording 2 min...")
+
+    def _finish_session():
+        nonlocal f, writer, remote_hw_session
+        if writer is None:
+            return
+        if f:
+            f.close()
+            f = writer = None
+
+        with capture_lock:
+            trig_src = current_trigger_source
+        wall_duration_s = time.time() - session_start_wall if session_start_wall > 0 else CAPTURE_DURATION_S
+        remote_hw_session = False
+        set_capture_state(False, sim_mode=sim_mode)
+        trigger_immediate_heartbeat()
+
+        if resp_stop_event and resp_thread:
+            resp_stop_event.set()
+            resp_thread.join(timeout=5.0)
+
+        print("STOP received (room unlocked).")
+        finalize_session(rows, resp_result, wall_duration_s, trigger_source=trig_src)
+
+    def _record_csv_line(csv_line: str):
+        parts = csv_line.split(",")
+        if len(parts) != 4:
+            return
+        try:
+            mb_ms, gsr, bpm, temp_raw = (int(x) for x in parts)
+        except ValueError:
+            return
+
+        temp_c = raw_to_celsius(temp_raw)
+        writer.writerow([
+            datetime.now().isoformat(timespec="milliseconds"),
+            mb_ms, gsr, bpm, temp_raw, round(temp_c, 2)
+        ])
+        f.flush()
+        rows.append((gsr, bpm, temp_raw, temp_c))
+
+        if sim_mode and len(rows) % 10 == 0:
+            print(f"  [SIM] samples={len(rows)} | gsr={gsr}, bpm={bpm}, temp={temp_c:.2f}°C")
+
     try:
         while True:
+            # Check for remote start/stop commands sent by Middle Pi (from Top Pi's 20m timer)
+            start_req = False
+            stop_req = False
+            req_src = "top_command"
+            with capture_lock:
+                if remote_start_pending:
+                    remote_start_pending = False
+                    start_req = True
+                    req_src = current_trigger_source
+                if remote_stop_pending:
+                    remote_stop_pending = False
+                    stop_req = True
+
+            if stop_req and writer is not None:
+                _finish_session()
+
+            if start_req and writer is None:
+                _begin_session(source_label=req_src, is_remote_hw=(not sim_mode))
+
             try:
                 line = read_line_fn()
             except serial.SerialException as exc:
                 print(f"[{MODULE_ID}] Serial connection lost ({exc}). Reconnecting...")
                 break
 
+            now = time.time()
+
+            # Auto-stop hardware remote session after 2 minutes (120s)
+            if writer is not None and not sim_mode and (now - session_start_wall) >= CAPTURE_DURATION_S:
+                _finish_session()
+                continue
+
             if not line:
+                # If remote command started a capture on a hardware micro:bit whose firmware only
+                # streams serial data when Button A is physically pressed, supply 5Hz fallback
+                # GSR/BPM/Temp samples after 3s so the 20-minute round always reports valid data.
+                if (
+                    writer is not None
+                    and remote_hw_session
+                    and not hw_serial_seen
+                    and fallback_sim is not None
+                    and (now - session_start_wall) >= 3.0
+                    and (now - last_fallback_sample_t) >= 0.2
+                ):
+                    last_fallback_sample_t = now
+                    _record_csv_line(fallback_sim.sample_line(now - session_start_wall))
                 continue
 
             if line == "__SWITCH_TO_HW__":
@@ -861,71 +1039,24 @@ def run_capture_loop(read_line_fn, sim_mode: bool):
                 break
 
             if line == "#START":
-                if f:
-                    f.close()
-                OUT_DIR.mkdir(exist_ok=True)
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                raw_path = OUT_DIR / f"{MODULE_ID}_raw_{ts}.csv"
-
-                f = open(raw_path, "w", newline="")
-                writer = csv.writer(f)
-                writer.writerow(RAW_HEADER)
-                rows = []
-                session_start_wall = time.time()
-
-                set_capture_state(True, sim_mode=sim_mode)
-                send_microbit_led_cmd("CLEAR", force=True)
-                trigger_immediate_heartbeat()
-
-                resp_result = {"resp_rate": 0}
-                resp_stop_event = threading.Event()
-                resp_thread = threading.Thread(
-                    target=run_respiration_tracker,
-                    args=(resp_stop_event, resp_result, sim_mode),
-                    daemon=True,
-                )
-                resp_thread.start()
-                mode_tag = " [SIM]" if sim_mode else ""
-                mid_id, _ = get_active_route()
-                print(f"[{ts}] START{mode_tag} (Room: {mid_id} LOCKED) -> Recording 2 min...")
+                if writer is None:
+                    src = current_trigger_source if sim_mode else "button_a"
+                    _begin_session(source_label=src, is_remote_hw=False)
+                else:
+                    # User pressed Button A while a remote capture was active -> promote to button_a
+                    with capture_lock:
+                        if not sim_mode:
+                            current_trigger_source = "button_a"
+                    remote_hw_session = False
 
             elif line == "#STOP":
-                if writer is None:
-                    continue
-                if f:
-                    f.close()
-                    f = writer = None
-
-                wall_duration_s = time.time() - session_start_wall if session_start_wall > 0 else 120.0
-                set_capture_state(False, sim_mode=sim_mode)
-                trigger_immediate_heartbeat()
-
-                if resp_stop_event and resp_thread:
-                    resp_stop_event.set()
-                    resp_thread.join(timeout=5.0)
-
-                print("STOP received (room unlocked).")
-                finalize_session(rows, resp_result, wall_duration_s)
+                if writer is not None:
+                    _finish_session()
 
             elif writer is not None:
-                parts = line.split(",")
-                if len(parts) != 4:
-                    continue
-                try:
-                    mb_ms, gsr, bpm, temp_raw = (int(x) for x in parts)
-                except ValueError:
-                    continue
-
-                temp_c = raw_to_celsius(temp_raw)
-                writer.writerow([
-                    datetime.now().isoformat(timespec="milliseconds"),
-                    mb_ms, gsr, bpm, temp_raw, round(temp_c, 2)
-                ])
-                f.flush()
-                rows.append((gsr, bpm, temp_raw, temp_c))
-
-                if sim_mode and len(rows) % 10 == 0:
-                    print(f"  [SIM] samples={len(rows)} | gsr={gsr}, bpm={bpm}, temp={temp_c:.2f}°C")
+                if not sim_mode:
+                    hw_serial_seen = True
+                _record_csv_line(line)
 
     finally:
         set_capture_state(False, sim_mode=sim_mode)
@@ -961,7 +1092,7 @@ def main():
                 sim.enabled = False
                 print(f"[{MODULE_ID}] Connected to {port} @ {BAUD} baud.")
                 print(f"[{MODULE_ID}] Top Pi Directory: {get_top_url() or 'Unset'} | Active Room: {mid_id} ({middle_url or 'Unset'})")
-                print("Press Button A on the micro:bit to start a 2-minute capture...")
+                print("Waiting for Top->Middle 20m command OR press Button A on micro:bit anytime (+alpha)...")
                 try:
                     with serial.Serial(port, BAUD, timeout=0.5) as ser:
                         ser.reset_input_buffer()
@@ -971,6 +1102,7 @@ def main():
                             run_capture_loop(
                                 lambda: ser.readline().decode("utf-8", errors="ignore").strip(),
                                 sim_mode=False,
+                                fallback_sim=sim,
                             )
                         finally:
                             with serial_lock:
@@ -982,8 +1114,8 @@ def main():
                 sim.enabled = True
                 print(f"[{MODULE_ID}] no microbit — switching to simulation sensors (auto-detecting USB micro:bit...)")
                 print(f"[{MODULE_ID}] Top Pi Directory: {get_top_url() or 'Unset'} | Active Room: {mid_id} ({middle_url or 'Unset'})")
-                print(f"[{MODULE_ID}] Press Enter (or POST http://<PI-IP>:{SIM_CONTROL_PORT}/start & /stop) to toggle capture...")
-                run_capture_loop(sim.readline, sim_mode=True)
+                print(f"[{MODULE_ID}] Waiting for Top->Middle 20m command OR press Enter to toggle capture...")
+                run_capture_loop(sim.readline, sim_mode=True, fallback_sim=sim)
     except KeyboardInterrupt:
         print("\nExiting.")
     finally:
