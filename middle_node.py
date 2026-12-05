@@ -13,6 +13,7 @@ import csv
 import glob
 import json
 import math
+import mmap
 import os
 import random
 import re
@@ -275,33 +276,107 @@ class RoomEnvironmentController:
         return dict(self._current_ctrl)
 
     def _set_hdmi_color(self, hex_color: str):
-        fb = Path("/dev/fb0")
-        if not fb.exists():
-            return
+        """Paint every available Raspberry Pi framebuffer (fb0, fb1, ...)."""
         try:
             blink = Path("/sys/class/graphics/fbcon/cursor_blink")
             if blink.exists():
                 blink.write_text("0")
+
             tty1 = Path("/dev/tty1")
             if tty1.exists():
                 tty1.write_bytes(b"\033[?25l")
 
-            w, h = map(int, Path("/sys/class/graphics/fb0/virtual_size").read_text().strip().split(","))
-            bpp = int(Path("/sys/class/graphics/fb0/bits_per_pixel").read_text().strip())
-            stride = int(Path("/sys/class/graphics/fb0/stride").read_text().strip())
+            hc = (hex_color or "#000000").strip().lstrip("#")
+            if len(hc) != 6:
+                raise ValueError(f"Invalid RGB color: {hex_color!r}")
+            r, g, b = (int(hc[i:i + 2], 16) for i in (0, 2, 4))
 
-            hc = (hex_color or "#000000").lstrip("#")
-            r, g, b = int(hc[0:2], 16), int(hc[2:4], 16), int(hc[4:6], 16)
-            if bpp == 32:
-                px = bytes([b, g, r, 0xFF])
-            elif bpp == 16:
-                px = struct.pack("<H", ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
-            else:
-                return
-            row = (px * w)[:stride].ljust(stride, b"\x00")
-            fb.write_bytes(row * h)
-        except Exception as e:
-            print(f"[{MIDDLE_ID}] HDMI framebuffer warning: {e}")
+            graphics_dir = Path("/sys/class/graphics")
+            framebuffer_paths = sorted(
+                graphics_dir.glob("fb[0-9]*"),
+                key=lambda item: int(item.name[2:]) if item.name[2:].isdigit() else 999,
+            )
+            painted = 0
+
+            for sysd in framebuffer_paths:
+                fb = Path("/dev") / sysd.name
+                if not fb.exists():
+                    continue
+                try:
+                    (sysd / "blank").write_text("0")
+                    w, h = map(int, (sysd / "virtual_size").read_text().strip().split(","))
+                    bpp = int((sysd / "bits_per_pixel").read_text().strip())
+                    stride = int((sysd / "stride").read_text().strip())
+
+                    if bpp == 32:
+                        pixel = bytes((b, g, r, 0xFF))
+                    elif bpp == 24:
+                        pixel = bytes((b, g, r))
+                    elif bpp == 16:
+                        pixel = struct.pack("<H", ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
+                    else:
+                        print(f"[{MIDDLE_ID}] HDMI framebuffer {sysd.name}: unsupported pixel format ({bpp} bpp)")
+                        continue
+
+                    row = (pixel * w)[:stride].ljust(stride, b"\x00")
+                    frame = row * h
+                    fd = os.open(str(fb), os.O_RDWR)
+                    try:
+                        with mmap.mmap(fd, len(frame), flags=mmap.MAP_SHARED, prot=mmap.PROT_WRITE) as fb_map:
+                            fb_map.seek(0)
+                            fb_map.write(frame)
+                            fb_map.flush()
+                    finally:
+                        os.close(fd)
+                    painted += 1
+                except (OSError, ValueError, IndexError) as exc:
+                    print(f"[{MIDDLE_ID}] HDMI framebuffer warning ({sysd.name}): {exc}")
+
+            if painted == 0:
+                print(f"[{MIDDLE_ID}] HDMI framebuffer warning: no framebuffer painted")
+        except Exception as exc:
+            print(f"[{MIDDLE_ID}] HDMI framebuffer warning: {exc}")
+
+    def _resolve_alsa_device(self) -> str:
+        """Use explicit ALSA config first; otherwise identify HDMI-1 or a sole HDMI card."""
+        configured_device = os.getenv("ALSA_DEVICE", "").strip()
+        if configured_device:
+            return configured_device
+
+        configured_card = os.getenv("HDMI_AUDIO_CARD", "").strip()
+        if configured_card:
+            return f"plughw:CARD={configured_card},DEV=0"
+
+        try:
+            result = subprocess.run(
+                ["aplay", "-l"], check=False, capture_output=True, text=True, timeout=4.0
+            )
+            cards: list[tuple[str, str]] = []
+            for line in result.stdout.splitlines():
+                match = re.match(r"^card\s+(\d+):\s*([^,]+)", line, re.IGNORECASE)
+                if match and "hdmi" in line.lower():
+                    cards.append((match.group(1), line))
+
+            if not cards:
+                print(f"[{MIDDLE_ID}] Audio warning: no HDMI ALSA card detected; using ALSA default")
+                return ""
+
+            hdmi1 = [
+                card for card in cards
+                if re.search(r"hdmi[- _]?1|vc4hdmi1", card[1], re.IGNORECASE)
+            ]
+            if len(hdmi1) == 1:
+                return f"plughw:CARD={hdmi1[0][0]},DEV=0"
+            if len(cards) == 1:
+                return f"plughw:CARD={cards[0][0]},DEV=0"
+
+            print(
+                f"[{MIDDLE_ID}] Audio warning: multiple HDMI cards are present and HDMI-1 "
+                "could not be identified. Set ALSA_DEVICE or HDMI_AUDIO_CARD in the service environment."
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[{MIDDLE_ID}] Audio device detection warning: {exc}")
+        return ""
 
     def _stop_music_locked(self):
         if self._audio_proc is not None:
@@ -319,7 +394,6 @@ class RoomEnvironmentController:
         hdmi_hex = "#000000" if setting == "Standby" else ctrl.get("color_hex", "#000000")
         self._set_hdmi_color(hdmi_hex)
         track_path = self._active_track_path
-        alsa_dev = os.getenv("ALSA_DEVICE", "").strip()
 
         with self._audio_lock:
             if (
@@ -336,7 +410,11 @@ class RoomEnvironmentController:
                     print(f"[{MIDDLE_ID}] Audio warning: no track found for state '{setting}' in {MUSIC_DIR}")
                 return
 
-            cmd = ["mpg123", "-q", "--loop", "-1"]
+            cmd = [
+                "mpg123", "-q", "--loop", "-1",
+                "-o", "alsa", "--buffer", "2048", "-r", "48000", "-f", "14000",
+            ]
+            alsa_dev = self._resolve_alsa_device()
             if alsa_dev:
                 cmd.extend(["-a", alsa_dev])
             cmd.append(str(track_path))
@@ -349,8 +427,11 @@ class RoomEnvironmentController:
                     stderr=subprocess.DEVNULL,
                 )
                 self._current_track = track_path
-                print(f"[{MIDDLE_ID}] Speaker looping: {track_path.name} (state={setting})")
+                target = alsa_dev or "ALSA default"
+                print(f"[{MIDDLE_ID}] Speaker looping: {track_path.name} (state={setting}, output={target})")
             except FileNotFoundError:
+                self._audio_proc = None
+                self._current_track = None
                 print(f"[{MIDDLE_ID}] Audio error: mpg123 is not installed.")
 
     def reset(self):
