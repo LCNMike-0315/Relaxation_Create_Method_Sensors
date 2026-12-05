@@ -8,14 +8,17 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import csv
 import glob
 import json
 import math
 import os
+import random
 import re
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -47,6 +50,14 @@ TEMP_THRESHOLD_C = 23.0
 ROOM_CAPACITY = 10.0
 
 DEFAULT_RM_TEMP_C = float(os.getenv("RM_TEMP", "23.0"))
+
+# --- LOCAL SPEAKER AUDIO CONFIGURATION ---
+MUSIC_DIR = Path(__file__).resolve().parent / "music"
+MUSIC_FILES: dict[str, str] = {
+    "Anxiety": "anxiety.mp3",
+    "Displeasure": "displeasure.mp3",
+    "Anger": "anger.mp3",
+}
 
 # Emotion -> Multimodal Relaxation Presets
 ENVIRONMENT_PRESETS: dict[str, dict[str, str]] = {
@@ -93,13 +104,15 @@ class RoomEnvironmentController:
     """
     Holds the active room environment command (music loop, projector color, aroma, AC)
     and triggers updates only when the target command changes.
-    Currently runs in dashboard-only mode; device hooks can be attached later.
     """
 
     def __init__(self):
         self._last_key: tuple[str, float] | None = None
         self._last_changed_at: str = datetime.now().isoformat(timespec="seconds")
         self._current_ctrl: dict = self._build_payload("Standby", 25.0, changed=False)
+        self._audio_proc: subprocess.Popen | None = None
+        self._current_track: Path | None = None
+        self._audio_lock = threading.Lock()
 
     def _build_payload(self, setting: str, ac_target: float, changed: bool) -> dict:
         preset = ENVIRONMENT_PRESETS.get(setting, ENVIRONMENT_PRESETS["Standby"])
@@ -147,23 +160,80 @@ class RoomEnvironmentController:
 
         return dict(self._current_ctrl)
 
+    def _stop_music_locked(self):
+        if self._audio_proc is not None:
+            if self._audio_proc.poll() is None:
+                self._audio_proc.terminate()
+                try:
+                    self._audio_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._audio_proc.kill()
+            self._audio_proc = None
+        self._current_track = None
+
+    def _resolve_track_path(self, setting: str) -> Path | None:
+        if setting == "Standby":
+            return None
+        if setting in MUSIC_FILES:
+            candidate = MUSIC_DIR / MUSIC_FILES[setting]
+            return candidate if candidate.exists() else None
+        if setting == "Random":
+            dedicated = MUSIC_DIR / "random.mp3"
+            if dedicated.exists():
+                return dedicated
+            pool = [MUSIC_DIR / fname for fname in MUSIC_FILES.values() if (MUSIC_DIR / fname).exists()]
+            return random.choice(pool) if pool else None
+        return None
+
     def _dispatch_hardware_hooks(self, ctrl: dict):
-        # Dashboard-only mode for now.
-        # Future hardware integration points:
-        # 1. Speaker loop: start/switch looping audio file for ctrl["music"] until next command
-        # 2. Projector color: display solid ctrl["color_hex"] until next command
-        # 3. Aroma diffuser: switch aroma output for ctrl["aroma"]
-        pass
+        setting = ctrl.get("device_setting", "Standby")
+        track_path = self._resolve_track_path(setting)
+        alsa_dev = os.getenv("ALSA_DEVICE", "").strip()
+
+        with self._audio_lock:
+            if (
+                track_path is not None
+                and track_path == self._current_track
+                and self._audio_proc is not None
+                and self._audio_proc.poll() is None
+            ):
+                return
+
+            self._stop_music_locked()
+            if track_path is None:
+                if setting != "Standby":
+                    print(f"[{MIDDLE_ID}] Audio warning: no track found for state '{setting}' in {MUSIC_DIR}")
+                return
+
+            cmd = ["mpg123", "-q", "--loop", "-1"]
+            if alsa_dev:
+                cmd.extend(["-a", alsa_dev])
+            cmd.append(str(track_path))
+
+            try:
+                self._audio_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._current_track = track_path
+                print(f"[{MIDDLE_ID}] Speaker looping: {track_path.name} (state={setting})")
+            except FileNotFoundError:
+                print(f"[{MIDDLE_ID}] Audio error: mpg123 is not installed.")
 
     def reset(self):
         self._last_key = None
         self._last_changed_at = datetime.now().isoformat(timespec="seconds")
         self._current_ctrl = self._build_payload("Standby", 25.0, changed=False)
+        with self._audio_lock:
+            self._stop_music_locked()
 
 
 state_lock = threading.Lock()
 active_nodes: dict[str, dict] = {}
 env_controller = RoomEnvironmentController()
+atexit.register(env_controller.reset)
 latest_rm_temp_c: float = DEFAULT_RM_TEMP_C
 latest_rm_temp_source: str = "default"
 latest_rm_temp_ts: float = 0.0
@@ -403,7 +473,7 @@ def build_group_packet_locked(event_type: str, trigger_module: str | None = None
         "group_summary": {
             "mean_eda_peaks_2min": avg_field("eda_peaks_2min"),
             "mean_bpm": avg_field("mean_bpm"),
-            "mean_resp_rate_min": avg_field("resp_rate_min"),
+            "mean_resp_rate_min": avg_field("mean_resp_rate_min"),
             "mean_temp_c": avg_field("mean_temp_c"),
         },
         "context_analysis": context_analysis,
