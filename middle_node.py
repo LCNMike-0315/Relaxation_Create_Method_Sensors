@@ -106,19 +106,53 @@ class RoomEnvironmentController:
     Holds the active room environment command (music loop, projector color, aroma, AC).
     Enforces a 25-minute cooldown between active environment changes, while allowing
     immediate transitions out of Standby (first data) and back into Standby (empty/reset).
+    In Random mode, every device independently picks via random.choice().
     """
+
+    RANDOM_COLORS: list[tuple[str, str]] = [
+        ("Blue", "#2563eb"),
+        ("Green", "#16a34a"),
+        ("Yellow", "#eab308"),
+    ]
+    RANDOM_AROMAS: list[str] = [
+        "Woody",
+        "Citrus Mint",
+        "Mixed (Woody + Citrus Mint)",
+    ]
+    RANDOM_AC_TEMPS: list[float] = [22.0, 25.0]
 
     def __init__(self):
         self._current_key: tuple[str, float] = ("Standby", 25.0)
         self._last_change_mono: float = 0.0
         self._last_changed_at: str = datetime.now().isoformat(timespec="seconds")
         self._last_deferred_log_mono: float = 0.0
+        self._active_track_path: Path | None = None
+        self._active_override: dict[str, str] = {}
         self._current_ctrl: dict = self._build_payload(
             "Standby", 25.0, changed=False, cooldown_remaining_s=0.0, pending_setting=None
         )
         self._audio_proc: subprocess.Popen | None = None
         self._current_track: Path | None = None
         self._audio_lock = threading.Lock()
+
+    def _roll_random_devices(self) -> tuple[Path | None, float, dict[str, str]]:
+        pool = [MUSIC_DIR / fname for fname in MUSIC_FILES.values() if (MUSIC_DIR / fname).exists()]
+        dedicated = MUSIC_DIR / "random.mp3"
+        if dedicated.exists():
+            pool.append(dedicated)
+
+        track = random.choice(pool) if pool else None
+        track_label = f"Random ({track.stem.capitalize()})" if track else "Random (No file)"
+        color_name, color_hex = random.choice(self.RANDOM_COLORS)
+        aroma_name = random.choice(self.RANDOM_AROMAS)
+        ac_temp = random.choice(self.RANDOM_AC_TEMPS)
+
+        return track, ac_temp, {
+            "music": track_label,
+            "color": f"Random ({color_name})",
+            "color_hex": color_hex,
+            "aroma": f"Random ({aroma_name})",
+        }
 
     def _build_payload(
         self,
@@ -128,7 +162,9 @@ class RoomEnvironmentController:
         cooldown_remaining_s: float = 0.0,
         pending_setting: str | None = None,
     ) -> dict:
-        preset = ENVIRONMENT_PRESETS.get(setting, ENVIRONMENT_PRESETS["Standby"])
+        preset = dict(ENVIRONMENT_PRESETS.get(setting, ENVIRONMENT_PRESETS["Standby"]))
+        if self._active_override:
+            preset.update(self._active_override)
         return {
             "device_setting": setting,
             "ac_target_temp_c": ac_target,
@@ -156,16 +192,26 @@ class RoomEnvironmentController:
         else:
             desired_setting = "Random"
 
-        desired_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
-        desired_key = (desired_setting, desired_temp)
         now_mono = time.monotonic()
-
         active_setting, active_temp = self._current_key
         elapsed = (now_mono - self._last_change_mono) if self._last_change_mono > 0.0 else ENV_COOLDOWN_S
         remaining = max(0.0, ENV_COOLDOWN_S - elapsed) if active_setting != "Standby" else 0.0
 
-        # Case 1: Target matches what is already active
-        if desired_key == self._current_key:
+        # Keep current Random AC temp steady during the 25-minute cooldown; re-roll once expired
+        if desired_setting == "Random":
+            if active_setting == "Random" and elapsed < ENV_COOLDOWN_S:
+                desired_temp = active_temp
+                reroll_random = False
+            else:
+                desired_temp = active_temp
+                reroll_random = True
+        else:
+            desired_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
+            reroll_random = False
+
+        desired_key = (desired_setting, desired_temp)
+
+        if desired_key == self._current_key and not reroll_random:
             self._current_ctrl = self._build_payload(
                 active_setting,
                 active_temp,
@@ -175,16 +221,30 @@ class RoomEnvironmentController:
             )
             return dict(self._current_ctrl)
 
-        # Case 2: Target differs -> check if immediate bypass applies (to/from Standby) or cooldown expired
         bypass_cooldown = (desired_setting == "Standby") or (active_setting == "Standby")
         if bypass_cooldown or elapsed >= ENV_COOLDOWN_S:
-            self._current_key = desired_key
+            if desired_setting == "Random":
+                track_path, chosen_temp, override = self._roll_random_devices()
+                self._active_track_path = track_path
+                self._active_override = override
+                applied_temp = chosen_temp
+            elif desired_setting in MUSIC_FILES:
+                candidate = MUSIC_DIR / MUSIC_FILES[desired_setting]
+                self._active_track_path = candidate if candidate.exists() else None
+                self._active_override = {}
+                applied_temp = desired_temp
+            else:
+                self._active_track_path = None
+                self._active_override = {}
+                applied_temp = desired_temp
+
+            self._current_key = (desired_setting, applied_temp)
             self._last_change_mono = 0.0 if desired_setting == "Standby" else now_mono
             self._last_changed_at = datetime.now().isoformat(timespec="seconds")
             next_cd = ENV_COOLDOWN_S if desired_setting != "Standby" else 0.0
             self._current_ctrl = self._build_payload(
                 desired_setting,
-                desired_temp,
+                applied_temp,
                 changed=True,
                 cooldown_remaining_s=next_cd,
                 pending_setting=None,
@@ -193,11 +253,10 @@ class RoomEnvironmentController:
                 f"[{MIDDLE_ID}] Env Command -> State={desired_setting} | "
                 f"Music='{self._current_ctrl['music']}' | "
                 f"Color={self._current_ctrl['color']} | "
-                f"Aroma={self._current_ctrl['aroma']} | AC={desired_temp}°C"
+                f"Aroma={self._current_ctrl['aroma']} | AC={applied_temp}°C"
             )
             self._dispatch_hardware_hooks(self._current_ctrl)
         else:
-            # Hold active environment until the 25-minute cooldown expires
             if (now_mono - self._last_deferred_log_mono) >= 60.0:
                 print(
                     f"[{MIDDLE_ID}] Env Cooldown active ({int(remaining)}s left): "
@@ -225,23 +284,9 @@ class RoomEnvironmentController:
             self._audio_proc = None
         self._current_track = None
 
-    def _resolve_track_path(self, setting: str) -> Path | None:
-        if setting == "Standby":
-            return None
-        if setting in MUSIC_FILES:
-            candidate = MUSIC_DIR / MUSIC_FILES[setting]
-            return candidate if candidate.exists() else None
-        if setting == "Random":
-            dedicated = MUSIC_DIR / "random.mp3"
-            if dedicated.exists():
-                return dedicated
-            pool = [MUSIC_DIR / fname for fname in MUSIC_FILES.values() if (MUSIC_DIR / fname).exists()]
-            return random.choice(pool) if pool else None
-        return None
-
     def _dispatch_hardware_hooks(self, ctrl: dict):
         setting = ctrl.get("device_setting", "Standby")
-        track_path = self._resolve_track_path(setting)
+        track_path = self._active_track_path
         alsa_dev = os.getenv("ALSA_DEVICE", "").strip()
 
         with self._audio_lock:
@@ -280,12 +325,13 @@ class RoomEnvironmentController:
         self._current_key = ("Standby", 25.0)
         self._last_change_mono = 0.0
         self._last_changed_at = datetime.now().isoformat(timespec="seconds")
+        self._active_track_path = None
+        self._active_override = {}
         self._current_ctrl = self._build_payload(
             "Standby", 25.0, changed=False, cooldown_remaining_s=0.0, pending_setting=None
         )
         with self._audio_lock:
             self._stop_music_locked()
-
 
 START_MONO = time.monotonic()
 heartbeat_seq = 0
