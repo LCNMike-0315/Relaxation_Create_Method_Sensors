@@ -2,8 +2,8 @@
 # Middle-Layer Raspberry Pi Aggregator (3 Middle Pis: MID-01, MID-02, MID-03)
 # Reads live room temperature from connected BBC micro:bit via USB Serial,
 # receives from 0~10 dynamic Bottom Pis -> Computes Room Context Vectors, Cosine Similarities,
-# Conflict Detection, and stateful Room Environment Controls (Music, Color, Aroma, AC)
-# -> Forwards to Top Pi immediately on state changes, and relays capture commands from Top -> Bottom Pis.
+# Conflict Detection, and stateful Room Environment Controls (Music, Color, Aroma, AC) with 25-min cooldown
+# -> Sends 15s heartbeats and state changes to Top Pi, and relays capture commands from Top -> Bottom Pis.
 
 from __future__ import annotations
 
@@ -34,8 +34,9 @@ BOTTOM_CONTROL_PORT = int(os.getenv("SIM_CONTROL_PORT", "8002"))
 TOP_URL_FILE = Path("top_url.txt")
 OUT_DIR = Path("data")
 ACTIVE_TIMEOUT_S = 40.0     # Bottom Pi removed from active list if silent > 40s
-SYNC_INTERVAL_S = 15.0      # Periodic heartbeat/roster sync to Top Pi
+SYNC_INTERVAL_S = 15.0      # Periodic heartbeat/roster sync to Top Pi (Top marks offline > 45s)
 BLE_SCAN_INTERVAL_S = 3.0   # BLE proximity scan cadence (if bleak is installed)
+ENV_COOLDOWN_S = float(os.getenv("ENV_COOLDOWN_S", str(25 * 60)))  # 25-minute environment tuning cooldown
 
 # --- MICRO:BIT SERIAL CONFIGURATION ---
 MICROBIT_PORT = os.getenv("MICROBIT_PORT", "").strip()  # Auto-detects /dev/ttyACM* if empty
@@ -102,19 +103,31 @@ RECEIVED_HEADER = [
 
 class RoomEnvironmentController:
     """
-    Holds the active room environment command (music loop, projector color, aroma, AC)
-    and triggers updates only when the target command changes.
+    Holds the active room environment command (music loop, projector color, aroma, AC).
+    Enforces a 25-minute cooldown between active environment changes, while allowing
+    immediate transitions out of Standby (first data) and back into Standby (empty/reset).
     """
 
     def __init__(self):
-        self._last_key: tuple[str, float] | None = None
+        self._current_key: tuple[str, float] = ("Standby", 25.0)
+        self._last_change_mono: float = 0.0
         self._last_changed_at: str = datetime.now().isoformat(timespec="seconds")
-        self._current_ctrl: dict = self._build_payload("Standby", 25.0, changed=False)
+        self._last_deferred_log_mono: float = 0.0
+        self._current_ctrl: dict = self._build_payload(
+            "Standby", 25.0, changed=False, cooldown_remaining_s=0.0, pending_setting=None
+        )
         self._audio_proc: subprocess.Popen | None = None
         self._current_track: Path | None = None
         self._audio_lock = threading.Lock()
 
-    def _build_payload(self, setting: str, ac_target: float, changed: bool) -> dict:
+    def _build_payload(
+        self,
+        setting: str,
+        ac_target: float,
+        changed: bool,
+        cooldown_remaining_s: float = 0.0,
+        pending_setting: str | None = None,
+    ) -> dict:
         preset = ENVIRONMENT_PRESETS.get(setting, ENVIRONMENT_PRESETS["Standby"])
         return {
             "device_setting": setting,
@@ -125,6 +138,9 @@ class RoomEnvironmentController:
             "aroma": preset["aroma"],
             "updated_at": self._last_changed_at,
             "command_changed": changed,
+            "cooldown_s": int(ENV_COOLDOWN_S),
+            "cooldown_remaining_s": round(max(0.0, cooldown_remaining_s), 1),
+            "pending_setting": pending_setting,
         }
 
     def evaluate(self, state_vector: list[float], current_temp_c: float, has_active_data: bool) -> dict:
@@ -133,30 +149,68 @@ class RoomEnvironmentController:
         dom_idx = emo_vec.index(max_emo) if emo_vec else 0
 
         if not has_active_data:
-            emotion_setting = "Standby"
+            desired_setting = "Standby"
         elif max_emo > EMOTION_CONTROL_THRESHOLD:
             emotion_map = {0: "Anxiety", 1: "Displeasure", 2: "Anger"}
-            emotion_setting = emotion_map.get(dom_idx, "Random")
+            desired_setting = emotion_map.get(dom_idx, "Random")
         else:
-            emotion_setting = "Random"
+            desired_setting = "Random"
 
-        target_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
-        cmd_key = (emotion_setting, target_temp)
-        changed = cmd_key != self._last_key
+        desired_temp = 22.0 if current_temp_c >= TEMP_THRESHOLD_C else 25.0
+        desired_key = (desired_setting, desired_temp)
+        now_mono = time.monotonic()
 
-        if changed:
-            self._last_key = cmd_key
+        active_setting, active_temp = self._current_key
+        elapsed = (now_mono - self._last_change_mono) if self._last_change_mono > 0.0 else ENV_COOLDOWN_S
+        remaining = max(0.0, ENV_COOLDOWN_S - elapsed) if active_setting != "Standby" else 0.0
+
+        # Case 1: Target matches what is already active
+        if desired_key == self._current_key:
+            self._current_ctrl = self._build_payload(
+                active_setting,
+                active_temp,
+                changed=False,
+                cooldown_remaining_s=remaining,
+                pending_setting=None,
+            )
+            return dict(self._current_ctrl)
+
+        # Case 2: Target differs -> check if immediate bypass applies (to/from Standby) or cooldown expired
+        bypass_cooldown = (desired_setting == "Standby") or (active_setting == "Standby")
+        if bypass_cooldown or elapsed >= ENV_COOLDOWN_S:
+            self._current_key = desired_key
+            self._last_change_mono = 0.0 if desired_setting == "Standby" else now_mono
             self._last_changed_at = datetime.now().isoformat(timespec="seconds")
-            self._current_ctrl = self._build_payload(emotion_setting, target_temp, changed=True)
+            next_cd = ENV_COOLDOWN_S if desired_setting != "Standby" else 0.0
+            self._current_ctrl = self._build_payload(
+                desired_setting,
+                desired_temp,
+                changed=True,
+                cooldown_remaining_s=next_cd,
+                pending_setting=None,
+            )
             print(
-                f"[{MIDDLE_ID}] Env Command -> State={emotion_setting} | "
+                f"[{MIDDLE_ID}] Env Command -> State={desired_setting} | "
                 f"Music='{self._current_ctrl['music']}' | "
                 f"Color={self._current_ctrl['color']} | "
-                f"Aroma={self._current_ctrl['aroma']} | AC={target_temp}°C"
+                f"Aroma={self._current_ctrl['aroma']} | AC={desired_temp}°C"
             )
             self._dispatch_hardware_hooks(self._current_ctrl)
         else:
-            self._current_ctrl = self._build_payload(emotion_setting, target_temp, changed=False)
+            # Hold active environment until the 25-minute cooldown expires
+            if (now_mono - self._last_deferred_log_mono) >= 60.0:
+                print(
+                    f"[{MIDDLE_ID}] Env Cooldown active ({int(remaining)}s left): "
+                    f"holding '{active_setting}' (deferred '{desired_setting}')"
+                )
+                self._last_deferred_log_mono = now_mono
+            self._current_ctrl = self._build_payload(
+                active_setting,
+                active_temp,
+                changed=False,
+                cooldown_remaining_s=remaining,
+                pending_setting=desired_setting,
+            )
 
         return dict(self._current_ctrl)
 
@@ -223,13 +277,18 @@ class RoomEnvironmentController:
                 print(f"[{MIDDLE_ID}] Audio error: mpg123 is not installed.")
 
     def reset(self):
-        self._last_key = None
+        self._current_key = ("Standby", 25.0)
+        self._last_change_mono = 0.0
         self._last_changed_at = datetime.now().isoformat(timespec="seconds")
-        self._current_ctrl = self._build_payload("Standby", 25.0, changed=False)
+        self._current_ctrl = self._build_payload(
+            "Standby", 25.0, changed=False, cooldown_remaining_s=0.0, pending_setting=None
+        )
         with self._audio_lock:
             self._stop_music_locked()
 
 
+START_MONO = time.monotonic()
+heartbeat_seq = 0
 state_lock = threading.Lock()
 active_nodes: dict[str, dict] = {}
 env_controller = RoomEnvironmentController()
@@ -431,8 +490,10 @@ def prune_stale_nodes_locked(now: float):
 
 
 def build_group_packet_locked(event_type: str, trigger_module: str | None = None) -> dict:
+    global heartbeat_seq
     now = time.time()
     prune_stale_nodes_locked(now)
+    heartbeat_seq += 1
 
     if latest_rm_temp_source == "microbit" and (now - latest_rm_temp_ts) <= MICROBIT_STALE_S:
         rm_temp_c = round(latest_rm_temp_c, 2)
@@ -462,6 +523,10 @@ def build_group_packet_locked(event_type: str, trigger_module: str | None = None
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "middle_id": MIDDLE_ID,
         "listen_port": LISTEN_PORT,
+        "online": True,
+        "heartbeat_seq": heartbeat_seq,
+        "heartbeat_interval_s": SYNC_INTERVAL_S,
+        "uptime_s": round(time.monotonic() - START_MONO, 1),
         "event": event_type,
         "trigger_module": trigger_module,
         "rm_temp_c": rm_temp_c,
@@ -473,7 +538,7 @@ def build_group_packet_locked(event_type: str, trigger_module: str | None = None
         "group_summary": {
             "mean_eda_peaks_2min": avg_field("eda_peaks_2min"),
             "mean_bpm": avg_field("mean_bpm"),
-            "mean_resp_rate_min": avg_field("mean_resp_rate_min"),
+            "mean_resp_rate_min": avg_field("resp_rate_min"),
             "mean_temp_c": avg_field("mean_temp_c"),
         },
         "context_analysis": context_analysis,
@@ -636,10 +701,18 @@ def reset_middle_and_bottoms() -> dict:
 
 
 def periodic_top_sync(stop_event: threading.Event):
+    last_warn_mono = 0.0
     while not stop_event.is_set():
         with state_lock:
             packet = build_group_packet_locked(event_type="heartbeat")
-        forward_to_top(packet)
+        top_url = get_top_url()
+        ok = forward_to_top(packet)
+        if not ok:
+            now_mono = time.monotonic()
+            if (now_mono - last_warn_mono) >= 60.0:
+                reason = "top_url.txt not set" if not top_url else f"Top Pi unreachable ({top_url})"
+                print(f"[{MIDDLE_ID}] Heartbeat warning: {reason}")
+                last_warn_mono = now_mono
         stop_event.wait(SYNC_INTERVAL_S)
 
 
@@ -721,8 +794,9 @@ async function refresh() {
   const d = await res.json();
   const ctx = d.context_analysis || {};
   const ctrl = ctx.room_control || {};
+  const cd = ctrl.cooldown_remaining_s > 0 ? ` | Cooldown: ${Math.ceil(ctrl.cooldown_remaining_s)}s` : '';
   document.getElementById('title').textContent = `${d.middle_id} — Room Environment Control`;
-  document.getElementById('sub').textContent = `Last command change: ${ctrl.updated_at || '-'} | Conflict: ${ctx.conflict_detected ? 'YES (' + ctx.conflict_outlier + ')' : 'No'}`;
+  document.getElementById('sub').textContent = `Last command change: ${ctrl.updated_at || '-'} | Conflict: ${ctx.conflict_detected ? 'YES (' + ctx.conflict_outlier + ')' : 'No'}${cd}`;
   document.getElementById('mode').textContent = ctrl.device_setting || 'Standby';
   document.getElementById('music').textContent = ctrl.music || 'None (Standby)';
   document.getElementById('color').innerHTML = `<span class="swatch" style="background:${ctrl.color_hex || '#1e293b'}"></span><span>${ctrl.color || 'Off'}</span>`;
@@ -956,7 +1030,7 @@ def main():
 
     rm_temp, rm_src = read_room_temperature()
     server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), MiddleHandler)
-    print(f"[{MIDDLE_ID}] Listening on 0.0.0.0:{LISTEN_PORT} (RmTemp={rm_temp}°C, source={rm_src})")
+    print(f"[{MIDDLE_ID}] Listening on 0.0.0.0:{LISTEN_PORT} (RmTemp={rm_temp}°C, source={rm_src}, EnvCooldown={int(ENV_COOLDOWN_S)}s)")
     print(f"[{MIDDLE_ID}] Target Top Pi: {get_top_url() or 'Not configured (set top_url.txt)'}")
     try:
         server.serve_forever()
