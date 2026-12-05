@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-# Top-Layer Cluster Coordinator & Dynamic Room Router (1 Top Pi <- 1~3 Middle Pis <- 0~10 Bottom Pis each)
-# Aggregates room context vectors, tracks BLE proximity across rooms, recommends participant moves
-# with a round-based post-move cooldown filter, triggers synchronized 20-minute capture commands down to
-# Middle Pis -> Bottom Pis, logs experiment CSVs, and serves /rooms UI.
+# Top-Layer Raspberry Pi Central Coordinator (TOP)
+# - Receives 15s heartbeats and state packets from Middle Pis (MID-01, MID-02, MID-03)
+# - Tracks Middle Pi Online/Offline status (45s heartbeat timeout) and displays on dashboard
+# - Aggregates room contexts, BLE proximity RSSI, and participant assignments (MOD-01..MOD-08)
+# - Broadcasts synchronized capture triggers and resets across all Middle Pis
 
 from __future__ import annotations
 
 import csv
-import io
 import json
 import os
+import shutil
 import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,118 +24,101 @@ from pathlib import Path
 # --- CONFIGURATION ---
 TOP_ID = os.getenv("TOP_ID") or socket.gethostname().upper()
 LISTEN_PORT = int(os.getenv("TOP_PORT", "8000"))
-OUT_DIR = Path("data")
-EVENTS_CSV = OUT_DIR / f"{TOP_ID}_cluster_events.csv"
+MIDDLE_CONTROL_PORT = int(os.getenv("MIDDLE_PORT", "8001"))
+BOTTOM_CONTROL_PORT = int(os.getenv("SIM_CONTROL_PORT", "8002"))
 
-MIDDLE_STALE_S = float(os.getenv("MIDDLE_STALE_S", "30.0"))
-BOTTOM_STALE_S = float(os.getenv("BOTTOM_STALE_S", "30.0"))
+EXPECTED_MIDDLE_IDS = [
+    m.strip().upper()
+    for m in os.getenv("EXPECTED_MIDDLE_IDS", "MID-01,MID-02,MID-03").split(",")
+    if m.strip()
+]
+EXPECTED_MODULE_IDS = [
+    m.strip().upper()
+    for m in os.getenv(
+        "EXPECTED_MODULE_IDS",
+        "MOD-01,MOD-02,MOD-03,MOD-04,MOD-05,MOD-06,MOD-07,MOD-08",
+    ).split(",")
+    if m.strip()
+]
+
+MIDDLE_OFFLINE_TIMEOUT_S = float(os.getenv("MIDDLE_OFFLINE_TIMEOUT_S", "45.0"))
+PARTICIPANT_OFFLINE_TIMEOUT_S = float(os.getenv("PARTICIPANT_OFFLINE_TIMEOUT_S", "50.0"))
 BLE_STALE_S = float(os.getenv("BLE_STALE_S", "20.0"))
-AUTO_BLE_INTERVAL_S = float(os.getenv("AUTO_BLE_INTERVAL_S", "15.0"))
-BLE_HYSTERESIS_DBM = float(os.getenv("BLE_HYSTERESIS_DBM", "4.0"))
 
-# Top Pi is the ONLY node that counts the 20-minute capture interval (1200s)
-CAPTURE_INTERVAL_S = float(os.getenv("CAPTURE_INTERVAL_S", "1200.0"))
+OUT_DIR = Path("data")
+ASSIGNMENTS_FILE = Path("room_assignments.json")
 
-# Post-move cooldown filter: suppress repeat move suggestions for N capture rounds
-MOVE_COOLDOWN_ROUNDS = int(os.getenv("MOVE_COOLDOWN_ROUNDS", "3"))
+TOP_CSV_HEADER = [
+    "received_at",
+    "top_id",
+    "middle_id",
+    "event",
+    "trigger_module",
+    "rm_temp_c",
+    "active_bottom_count",
+    "mean_eda_peaks_2min",
+    "mean_bpm",
+    "mean_resp_rate_min",
+    "mean_temp_c",
+    "device_setting",
+    "music",
+    "color",
+    "aroma",
+    "ac_target_temp_c",
+    "conflict_detected",
+    "conflict_outlier",
+]
 
-COSINE_CONFLICT_THRESHOLD = float(os.getenv("COSINE_CONFLICT_THRESHOLD", "0.95"))
-BODY_TEMP_THRESHOLD_C = float(os.getenv("BODY_TEMP_THRESHOLD_C", "36.0"))
-
-
-def _reading_signature(r: dict | None) -> str:
-    if not isinstance(r, dict) or not r:
-        return ""
-    if r.get("timestamp"):
-        return str(r["timestamp"])
-    return json.dumps(
-        {
-            "eda": r.get("eda_peaks_2min"),
-            "bpm": r.get("mean_bpm"),
-            "rr": r.get("resp_rate_min"),
-            "temp": r.get("mean_temp_c"),
-            "score": r.get("adaptability_score"),
-        },
-        sort_keys=True,
-    )
-
-
-class MoveCooldownTracker:
-    """Prevents recommending another room move until N capture rounds complete after a move."""
-
-    def __init__(self):
-        # mod_id -> {"from_room": str, "to_room": str, "rounds": int, "last_reading_sig": str}
-        self._state: dict[str, dict] = {}
-
-    def record_move(
-        self,
-        mod_id: str,
-        old_room: str | None,
-        new_room: str | None,
-        current_reading: dict | None = None,
-    ):
-        if not old_room or not new_room or old_room == "UNASSIGNED" or old_room == new_room:
-            return
-        self._state[mod_id] = {
-            "from_room": old_room,
-            "to_room": new_room,
-            "rounds": 0,
-            "last_reading_sig": _reading_signature(current_reading),
-        }
-        print(
-            f"[{TOP_ID}] Cooldown started for {mod_id}: moved {old_room} -> {new_room} "
-            f"(locked for {MOVE_COOLDOWN_ROUNDS} rounds)"
-        )
-
-    def record_capture_round(self, mod_id: str, reading: dict | None):
-        entry = self._state.get(mod_id)
-        if not entry:
-            return
-        sig = _reading_signature(reading)
-        if not sig:
-            return
-        if sig != entry["last_reading_sig"]:
-            entry["last_reading_sig"] = sig
-            entry["rounds"] += 1
-            print(
-                f"[{TOP_ID}] Cooldown round progress for {mod_id}: "
-                f"{entry['rounds']}/{MOVE_COOLDOWN_ROUNDS}"
-            )
-
-    def check(self, mod_id: str) -> tuple[bool, str]:
-        entry = self._state.get(mod_id)
-        if not entry:
-            return False, ""
-        rounds = entry["rounds"]
-        if rounds >= MOVE_COOLDOWN_ROUNDS:
-            del self._state[mod_id]
-            return False, ""
-        label = f"Cooldown: Moved -> {entry['to_room']} ({rounds}/{MOVE_COOLDOWN_ROUNDS} rounds)"
-        return True, label
-
-    def clear(self):
-        self._state.clear()
-
-
+# --- GLOBAL STATE ---
+START_MONO = time.monotonic()
 state_lock = threading.Lock()
-middle_nodes: dict[str, dict] = {}
-participants: dict[str, dict] = {}
-ble_table: dict[str, dict[str, dict]] = {}  # mod_id -> mid_id -> {"rssi": float, "ts": float}
-move_cooldown = MoveCooldownTracker()
 
-# Master 20-minute scheduler state (only Top Pi counts time)
-capture_command_seq: int = 0
-last_capture_cmd_ts: float = time.time()
-next_capture_cmd_ts: float = last_capture_cmd_ts + CAPTURE_INTERVAL_S
-last_capture_cmd_info: dict = {
-    "command_id": 0,
-    "source": "init",
-    "issued_at": None,
-    "middle_results": {},
-}
+middle_records: dict[str, dict] = {}
+middle_last_seen_mono: dict[str, float] = {}
+middle_last_seen_iso: dict[str, str] = {}
+
+participant_records: dict[str, dict] = {}
+participant_last_seen_mono: dict[str, float] = {}
+
+# ble_rssi[mod_id][mid_id] = {"rssi": int, "ts_mono": float}
+ble_rssi: dict[str, dict[str, dict]] = {}
+
+# room_assignments[mod_id] = "MID-01" | "MID-02" | "MID-03" | ""
+room_assignments: dict[str, str] = {}
+capture_command_seq = 0
+last_capture_info: dict | None = None
 
 
-def post_json(url: str, payload: dict, timeout: float = 3.0) -> bool:
+def _load_assignments() -> dict[str, str]:
+    if not ASSIGNMENTS_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(ASSIGNMENTS_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                str(k).strip().upper(): str(v).strip().upper()
+                for k, v in raw.items()
+                if str(k).strip()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_assignments_locked() -> None:
+    try:
+        ASSIGNMENTS_FILE.write_text(
+            json.dumps(room_assignments, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+room_assignments = _load_assignments()
+
+
+def post_json(url: str, payload: dict, timeout: float = 3.5) -> tuple[bool, dict]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -145,606 +128,513 @@ def post_json(url: str, payload: dict, timeout: float = 3.0) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 300
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
-
-
-def post_json_with_response(url: str, payload: dict, timeout: float = 4.0) -> tuple[bool, dict]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            parsed = json.loads(raw) if raw else {}
+            raw = resp.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(raw) if raw.strip() else {}
             return (200 <= resp.status < 300), (parsed if isinstance(parsed, dict) else {})
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False, {}
 
 
-def append_event_csv(row: dict):
+def _build_middle_snapshot_locked() -> dict[str, dict]:
+    now_mono = time.monotonic()
+    all_mids = sorted(
+        set(EXPECTED_MIDDLE_IDS)
+        | set(middle_records.keys())
+        | set(middle_last_seen_mono.keys())
+    )
+    out: dict[str, dict] = {}
+    for mid in all_mids:
+        base = dict(middle_records.get(mid, {}))
+        last_mono = middle_last_seen_mono.get(mid)
+        if last_mono is None:
+            age_s = None
+            is_online = False
+        else:
+            age_s = round(max(0.0, now_mono - last_mono), 1)
+            is_online = age_s <= MIDDLE_OFFLINE_TIMEOUT_S
+
+        base["middle_id"] = mid
+        base["online"] = is_online
+        base["status"] = "Online" if is_online else "Offline"
+        base["last_seen_ago_s"] = age_s
+        base["last_seen_at"] = middle_last_seen_iso.get(mid)
+        if not is_online:
+            base["recording_module_ids"] = []
+        out[mid] = base
+    return out
+
+
+def _build_participant_snapshot_locked(middles_snap: dict[str, dict]) -> dict[str, dict]:
+    now_mono = time.monotonic()
+    all_mods = sorted(
+        set(EXPECTED_MODULE_IDS)
+        | set(participant_records.keys())
+        | set(room_assignments.keys())
+        | set(ble_rssi.keys())
+    )
+
+    # Map which online Middle Pi currently reports each Bottom Pi attached
+    attached_mid_by_mod: dict[str, str] = {}
+    for mid, m_info in middles_snap.items():
+        if not m_info.get("online"):
+            continue
+        b_nodes = m_info.get("bottom_nodes") or {}
+        for mod_id, b_info in b_nodes.items():
+            attached_mid_by_mod[mod_id] = mid
+            rec = participant_records.setdefault(mod_id, {"module_id": mod_id})
+            if isinstance(b_info, dict):
+                if b_info.get("ip"):
+                    rec["ip"] = b_info["ip"]
+                rec["is_recording"] = bool(b_info.get("is_recording", False))
+                rec["recording_elapsed_s"] = float(b_info.get("recording_elapsed_s", 0.0))
+                rec["sim_mode"] = bool(b_info.get("sim_mode", False))
+                if b_info.get("latest_reading") is not None:
+                    rec["latest_reading"] = b_info["latest_reading"]
+            # Refresh last_seen based on Middle Pi's report
+            m_age = float(m_info.get("last_seen_ago_s") or 0.0)
+            b_age = float((b_info or {}).get("last_seen_ago_s") or 0.0)
+            participant_last_seen_mono[mod_id] = now_mono - (m_age + b_age)
+
+    out: dict[str, dict] = {}
+    for mod_id in all_mods:
+        rec = dict(participant_records.get(mod_id, {"module_id": mod_id}))
+        last_mono = participant_last_seen_mono.get(mod_id)
+        if last_mono is None:
+            age_s = None
+            is_online = False
+        else:
+            age_s = round(max(0.0, now_mono - last_mono), 1)
+            is_online = age_s <= PARTICIPANT_OFFLINE_TIMEOUT_S
+
+        # Fresh BLE RSSI readings per room
+        fresh_rssi: dict[str, int] = {}
+        for mid_id, r_info in (ble_rssi.get(mod_id) or {}).items():
+            if (now_mono - r_info["ts_mono"]) <= BLE_STALE_S:
+                fresh_rssi[mid_id] = int(r_info["rssi"])
+
+        nearest_mid = max(fresh_rssi, key=lambda k: fresh_rssi[k]) if fresh_rssi else None
+        assigned_mid = room_assignments.get(mod_id, "")
+        active_mid = attached_mid_by_mod.get(mod_id, assigned_mid)
+
+        rec["module_id"] = mod_id
+        rec["online"] = is_online
+        rec["status"] = "Online" if is_online else "Offline"
+        rec["last_seen_ago_s"] = age_s
+        rec["assigned_middle"] = assigned_mid
+        rec["attached_middle"] = attached_mid_by_mod.get(mod_id, "")
+        rec["effective_middle"] = active_mid
+        rec["ble_rssi"] = fresh_rssi
+        rec["nearest_middle_ble"] = nearest_mid
+        if not is_online:
+            rec["is_recording"] = False
+        out[mod_id] = rec
+    return out
+
+
+def build_state_payload_locked() -> dict:
+    middles_snap = _build_middle_snapshot_locked()
+    participants_snap = _build_participant_snapshot_locked(middles_snap)
+    middle_urls = {
+        mid: f"http://{info['ip']}:{info.get('listen_port', MIDDLE_CONTROL_PORT)}"
+        for mid, info in middles_snap.items()
+        if info.get("ip")
+    }
+    return {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "top_id": TOP_ID,
+        "uptime_s": round(time.monotonic() - START_MONO, 1),
+        "middle_offline_timeout_s": MIDDLE_OFFLINE_TIMEOUT_S,
+        "middle_nodes": middles_snap,
+        "participants": participants_snap,
+        "assignments": dict(room_assignments),
+        "middle_urls": middle_urls,
+        "last_capture": last_capture_info,
+    }
+
+
+def append_top_csv(packet: dict) -> None:
     OUT_DIR.mkdir(exist_ok=True)
-    file_exists = EVENTS_CSV.exists()
-    fieldnames = [
-        "timestamp",
-        "event",
-        "middle_id",
-        "module_id",
-        "assigned_room",
-        "rm_temp_c",
-        "conflict_detected",
-        "conflict_outlier",
-        "recommended_room",
-        "reason",
-    ]
-    with EVENTS_CSV.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow({k: row.get(k, "") for k in fieldnames})
+    csv_path = OUT_DIR / f"{TOP_ID}_received.csv"
+    write_header = not csv_path.exists()
+    gs = packet.get("group_summary") or {}
+    ctx = packet.get("context_analysis") or {}
+    ctrl = ctx.get("room_control") or {}
+    try:
+        with open(csv_path, "a", newline="", encoding="utf-8") as cf:
+            cw = csv.writer(cf)
+            if write_header:
+                cw.writerow(TOP_CSV_HEADER)
+            cw.writerow([
+                datetime.now().isoformat(timespec="seconds"),
+                TOP_ID,
+                packet.get("middle_id", ""),
+                packet.get("event", ""),
+                packet.get("trigger_module") or "",
+                packet.get("rm_temp_c", ""),
+                packet.get("active_bottom_count", ""),
+                gs.get("mean_eda_peaks_2min", ""),
+                gs.get("mean_bpm", ""),
+                gs.get("mean_resp_rate_min", ""),
+                gs.get("mean_temp_c", ""),
+                ctrl.get("device_setting", ""),
+                ctrl.get("music", ""),
+                ctrl.get("color", ""),
+                ctrl.get("aroma", ""),
+                ctrl.get("ac_target_temp_c", ""),
+                ctx.get("conflict_detected", ""),
+                ctx.get("conflict_outlier") or "",
+            ])
+    except OSError:
+        pass
 
 
-def dispatch_capture_command(source: str = "scheduled_20min") -> dict:
-    """Issues a synchronized capture command from Top Pi -> all Middle Pis -> all Bottom Pis."""
-    global capture_command_seq, last_capture_cmd_ts, next_capture_cmd_ts, last_capture_cmd_info
-    now = time.time()
-    issued_iso = datetime.now().isoformat(timespec="seconds")
-
+def trigger_all_captures(source: str = "top_dashboard", target_middle: str = "") -> dict:
+    global capture_command_seq, last_capture_info
     with state_lock:
         capture_command_seq += 1
         cmd_id = capture_command_seq
-        last_capture_cmd_ts = now
-        next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
-        targets = {
-            mid_id: m["url"]
-            for mid_id, m in sorted(middle_nodes.items())
-            if m.get("url")
-        }
+        middles_snap = _build_middle_snapshot_locked()
+        targets: dict[str, tuple[str, int]] = {}
+        for mid, info in middles_snap.items():
+            if target_middle and mid != target_middle:
+                continue
+            if info.get("ip") and info.get("online"):
+                targets[mid] = (str(info["ip"]), int(info.get("listen_port", MIDDLE_CONTROL_PORT)))
 
     cmd_payload = {
         "command_id": cmd_id,
         "top_id": TOP_ID,
         "source": source,
-        "issued_at": issued_iso,
+        "issued_at": datetime.now().isoformat(timespec="seconds"),
     }
 
     results: dict[str, dict] = {}
     res_lock = threading.Lock()
 
-    def _notify_middle(mid_id: str, url: str):
-        ok, resp = post_json_with_response(f"{url}/api/trigger_capture", cmd_payload, timeout=4.0)
+    def _call_mid(mid: str, ip: str, port: int):
+        ok, resp = post_json(f"http://{ip}:{port}/api/trigger_capture", cmd_payload, timeout=4.5)
         with res_lock:
-            results[mid_id] = {
-                "ok": ok,
-                "triggered_modules": resp.get("triggered_modules", []),
-                "unreachable_modules": resp.get("unreachable_modules", []),
-            }
+            results[mid] = resp if ok else {"ok": False, "error": "unreachable"}
 
     threads = [
-        threading.Thread(target=_notify_middle, args=(mid_id, url), daemon=True)
-        for mid_id, url in targets.items()
+        threading.Thread(target=_call_mid, args=(mid, ip, port), daemon=True)
+        for mid, (ip, port) in targets.items()
     ]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=5.0)
 
-    info = {
+    summary = {
+        "ok": True,
         "command_id": cmd_id,
-        "source": source,
-        "issued_at": issued_iso,
-        "middle_results": results,
+        "issued_at": cmd_payload["issued_at"],
+        "results": results,
     }
     with state_lock:
-        last_capture_cmd_info = info
+        last_capture_info = summary
+    print(f"[{TOP_ID}] Broadcast Capture #{cmd_id} -> {results}")
+    return summary
 
-    append_event_csv(
-        {
-            "timestamp": issued_iso,
-            "event": "trigger_capture",
-            "middle_id": ",".join(sorted(targets.keys())) if targets else "NONE",
-            "reason": f"Command #{cmd_id} ({source}) -> {json.dumps(results, ensure_ascii=False)}",
+
+def reset_entire_cluster() -> dict:
+    global last_capture_info
+    with state_lock:
+        middles_snap = _build_middle_snapshot_locked()
+        targets = {
+            mid: (str(info["ip"]), int(info.get("listen_port", MIDDLE_CONTROL_PORT)))
+            for mid, info in middles_snap.items()
+            if info.get("ip")
         }
-    )
-    print(
-        f"[{TOP_ID}] Dispatched Capture Command #{cmd_id} ({source}) -> "
-        f"{len(targets)} Middle Pi(s): {results}"
-    )
-    return info
+        for info in middle_records.values():
+            info["bottom_nodes"] = {}
+            info["active_bottom_count"] = 0
+            info["recording_module_ids"] = []
+        for p_info in participant_records.values():
+            p_info["latest_reading"] = None
+            p_info["is_recording"] = False
+            p_info["recording_elapsed_s"] = 0.0
+        last_capture_info = None
+
+    if OUT_DIR.exists():
+        for item in OUT_DIR.iterdir():
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+            except OSError:
+                pass
+    OUT_DIR.mkdir(exist_ok=True)
+
+    reset_results: dict[str, bool] = {}
+    for mid, (ip, port) in sorted(targets.items()):
+        ok, _ = post_json(f"http://{ip}:{port}/api/reset", {}, timeout=3.0)
+        reset_results[mid] = ok
+
+    print(f"[{TOP_ID}] Cluster reset executed -> {reset_results}")
+    return {"ok": True, "top_id": TOP_ID, "middle_reset": reset_results}
 
 
-def scheduled_capture_worker(stop_event: threading.Event):
-    """Master 20-minute clock on Top Pi (Middle and Module nodes do not count time)."""
-    while not stop_event.is_set():
-        now = time.time()
-        with state_lock:
-            due = now >= next_capture_cmd_ts
-        if due:
-            dispatch_capture_command(source="scheduled_20min")
-        stop_event.wait(1.0)
-
-
-def ensure_participant_locked(mod_id: str) -> dict:
-    if mod_id not in participants:
-        participants[mod_id] = {
-            "module_id": mod_id,
-            "ip": "",
-            "assigned_room": "UNASSIGNED",
-            "mode": "auto",
-            "is_recording": False,
-            "recording_started_at": None,
-            "recording_elapsed_s": 0.0,
-            "sim_mode": False,
-            "last_seen": time.time(),
-            "latest_reading": None,
-        }
-    return participants[mod_id]
-
-
-def assign_room_locked(mod_id: str, new_room: str, source: str = ""):
-    p = ensure_participant_locked(mod_id)
-    old_room = p.get("assigned_room") or "UNASSIGNED"
-    if not new_room or new_room == old_room:
-        return
-    p["assigned_room"] = new_room
-    move_cooldown.record_move(mod_id, old_room, new_room, p.get("latest_reading"))
-    if old_room != "UNASSIGNED" and old_room in middle_nodes:
-        old_mid = middle_nodes[old_room]
-        mid_url = old_mid.get("url", "").rstrip("/")
-        if mid_url:
-            threading.Thread(
-                target=post_json,
-                args=(f"{mid_url}/api/detach", {"module_id": mod_id}, 2.5),
-                daemon=True,
-            ).start()
-    print(f"[{TOP_ID}] Room assigned ({source}): {mod_id} {old_room} -> {new_room}")
-
-
-def get_fresh_ble_locked(mod_id: str, now: float) -> dict[str, float]:
-    raw = ble_table.get(mod_id, {})
-    fresh: dict[str, float] = {}
-    for mid_id, info in list(raw.items()):
-        if (now - info["ts"]) <= BLE_STALE_S:
-            fresh[mid_id] = float(info["rssi"])
+def assign_participant_room(mod_id: str, target_mid: str) -> dict:
+    mod_id = mod_id.strip().upper()
+    target_mid = target_mid.strip().upper()
+    with state_lock:
+        prev_mid = room_assignments.get(mod_id, "")
+        if target_mid in ("", "NONE", "UNASSIGNED"):
+            room_assignments.pop(mod_id, None)
+            target_mid = ""
         else:
-            del raw[mid_id]
-    return fresh
+            room_assignments[mod_id] = target_mid
+        _save_assignments_locked()
 
-
-def run_auto_ble_routing_locked(now: float, target_mod: str | None = None) -> int:
-    moved_count = 0
-    mod_ids = [target_mod] if target_mod else sorted(participants.keys())
-    for mod_id in mod_ids:
-        p = participants.get(mod_id)
-        if not p or p.get("mode", "auto") != "auto" or p.get("is_recording", False):
-            continue
-
-        fresh_rssi = get_fresh_ble_locked(mod_id, now)
-        if not fresh_rssi:
-            continue
-
-        best_mid, best_rssi = max(fresh_rssi.items(), key=lambda kv: kv[1])
-        cur_room = p.get("assigned_room", "UNASSIGNED")
-        if cur_room == "UNASSIGNED" or cur_room not in fresh_rssi:
-            assign_room_locked(mod_id, best_mid, source="auto-ble")
-            moved_count += 1
-        elif best_mid != cur_room:
-            cur_rssi = fresh_rssi[cur_room]
-            if (best_rssi - cur_rssi) >= BLE_HYSTERESIS_DBM:
-                assign_room_locked(mod_id, best_mid, source="auto-ble")
-                moved_count += 1
-    return moved_count
-
-
-def score_candidate_room(mod_id: str, p: dict, mid_id: str, mid_info: dict) -> float:
-    ctx = mid_info.get("context_analysis") or {}
-    rm_temp = float(ctx.get("rm_temp_c", mid_info.get("rm_temp_c", 23.0)))
-    crowdedness = float(ctx.get("crowdedness", mid_info.get("active_bottom_count", 0)))
-    eq_wt = (ctx.get("strategy_vectors") or {}).get("Equality With Weight") or [0.0, 0.0, 0.0, 0.0]
-
-    r = p.get("latest_reading") or {}
-    nv = r.get("norm_vec") or [0.0, 0.0, 0.0, 0.0]
-    body_temp = float(r.get("mean_temp_c") or BODY_TEMP_THRESHOLD_C)
-
-    if body_temp >= BODY_TEMP_THRESHOLD_C:
-        thermal_pen = max(0.0, rm_temp - 22.0) * 0.6
-    else:
-        thermal_pen = max(0.0, 24.0 - rm_temp) * 0.6
-
-    emo_overlap = sum(float(nv[i]) * float(eq_wt[i]) for i in range(min(3, len(nv), len(eq_wt))))
-    conflict_pen = 1.5 if ctx.get("conflict_detected") else 0.0
-
-    return round(thermal_pen + emo_overlap * 0.5 + crowdedness * 0.35 + conflict_pen, 4)
-
-
-def compute_recommendation_locked(mod_id: str) -> dict:
-    p = participants.get(mod_id)
-    if not p:
-        return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    in_cooldown, cooldown_label = move_cooldown.check(mod_id)
-    if in_cooldown:
-        return {
-            "should_move": False,
-            "target_room": None,
-            "cooldown_active": True,
-            "label": f"Steady ({cooldown_label})",
-            "reason": cooldown_label,
-        }
-
-    cur_room = p.get("assigned_room", "UNASSIGNED")
-    if cur_room == "UNASSIGNED" or cur_room not in middle_nodes:
-        return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    if p.get("is_recording", False):
-        return {
-            "should_move": False,
-            "target_room": None,
-            "label": "Locked (Recording in progress)",
-            "reason": "",
-        }
-
-    r = p.get("latest_reading")
-    if not isinstance(r, dict):
-        return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    cur_mid = middle_nodes[cur_room]
-    cur_ctx = cur_mid.get("context_analysis") or {}
-    conflict_detected = bool(cur_ctx.get("conflict_detected", False))
-    conflict_outlier = cur_ctx.get("conflict_outlier")
-
-    other_rooms = [m_id for m_id in sorted(middle_nodes.keys()) if m_id != cur_room]
-    if not other_rooms or not conflict_detected:
-        return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    if conflict_outlier and conflict_outlier != mod_id and int(cur_ctx.get("crowdedness", 1)) > 1:
-        return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    best_room = min(
-        other_rooms,
-        key=lambda m_id: score_candidate_room(mod_id, p, m_id, middle_nodes[m_id]),
-    )
-    best_temp = middle_nodes[best_room].get("rm_temp_c", 23.0)
-    reason = f"Conflict Outlier (Fairness priority) -> {best_room} ({best_temp}°C)"
-    return {
-        "should_move": True,
-        "target_room": best_room,
-        "cooldown_active": False,
-        "label": f"Move -> {best_room}",
-        "reason": reason,
-    }
-
-
-def build_cluster_snapshot_locked() -> dict:
-    now = time.time()
-    mids_out = {}
-    for mid_id in sorted(middle_nodes.keys()):
-        m = middle_nodes[mid_id]
-        stale = (now - m["last_seen"]) > MIDDLE_STALE_S
-        assigned_here = sorted(
-            mod_id for mod_id, p in participants.items() if p.get("assigned_room") == mid_id
+        middles_snap = _build_middle_snapshot_locked()
+        prev_info = middles_snap.get(prev_mid) if prev_mid else None
+        new_info = middles_snap.get(target_mid) if target_mid else None
+        p_info = participant_records.get(mod_id, {})
+        b_ip = p_info.get("ip", "")
+        new_mid_url = (
+            f"http://{new_info['ip']}:{new_info.get('listen_port', MIDDLE_CONTROL_PORT)}"
+            if (new_info and new_info.get("ip"))
+            else ""
         )
-        mids_out[mid_id] = {
-            "middle_id": mid_id,
-            "ip": m.get("ip", ""),
-            "url": m.get("url", ""),
-            "online": not stale,
-            "last_seen_ago_s": round(now - m["last_seen"], 1),
-            "rm_temp_c": m.get("rm_temp_c", 23.0),
-            "rm_temp_source": m.get("rm_temp_source", "default"),
-            "active_bottom_count": len(assigned_here),
-            "active_module_ids": assigned_here,
-            "recording_module_ids": m.get("recording_module_ids", []),
-            "context_analysis": m.get("context_analysis", {}),
-        }
 
-    mods_out = {}
-    recording_now = []
-    for mod_id in sorted(participants.keys()):
-        p = participants[mod_id]
-        online = (now - p["last_seen"]) <= BOTTOM_STALE_S
-        is_rec = bool(p.get("is_recording", False))
-        started_at = p.get("recording_started_at")
-        if is_rec:
-            recording_now.append(mod_id)
-            if started_at is not None:
-                live_elapsed = max(float(p.get("recording_elapsed_s", 0.0)), now - float(started_at))
-            else:
-                live_elapsed = float(p.get("recording_elapsed_s", 0.0))
-        else:
-            live_elapsed = 0.0
+    # Notify previous Middle Pi to detach immediately if switching rooms
+    if prev_mid and prev_mid != target_mid and prev_info and prev_info.get("ip"):
+        post_json(
+            f"http://{prev_info['ip']}:{prev_info.get('listen_port', MIDDLE_CONTROL_PORT)}/api/detach",
+            {"module_id": mod_id},
+            timeout=2.0,
+        )
 
-        ble_signals = get_fresh_ble_locked(mod_id, now)
-        rec = compute_recommendation_locked(mod_id)
-        mods_out[mod_id] = {
-            "module_id": mod_id,
-            "ip": p.get("ip", ""),
-            "online": online,
-            "last_seen_ago_s": round(now - p["last_seen"], 1),
-            "assigned_room": p.get("assigned_room", "UNASSIGNED"),
-            "mode": p.get("mode", "auto"),
-            "is_recording": is_rec,
-            "recording_elapsed_s": round(live_elapsed, 1),
-            "sim_mode": bool(p.get("sim_mode", False)),
-            "ble_signals": ble_signals,
-            "latest_reading": p.get("latest_reading"),
-            "recommendation": rec,
-        }
+    # Notify Bottom Pi directly if its IP is known
+    if b_ip:
+        post_json(
+            f"http://{b_ip}:{BOTTOM_CONTROL_PORT}/api/assign",
+            {"module_id": mod_id, "middle_id": target_mid, "middle_url": new_mid_url},
+            timeout=2.0,
+        )
 
-    directory = {mid_id: m["url"] for mid_id, m in mids_out.items() if m.get("url")}
-    remaining_s = max(0.0, round(next_capture_cmd_ts - now, 1))
-
+    print(f"[{TOP_ID}] Assigned {mod_id} -> {target_mid or 'UNASSIGNED'}")
     return {
-        "top_id": TOP_ID,
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
-        "cooldown_config": {"rounds": MOVE_COOLDOWN_ROUNDS},
-        "capture_scheduler": {
-            "interval_s": CAPTURE_INTERVAL_S,
-            "next_in_s": remaining_s,
-            "command_seq": capture_command_seq,
-            "last_command": last_capture_cmd_info,
-        },
-        "recording_now": recording_now,
-        "directory": directory,
-        "middle_nodes": mids_out,
-        "participants": mods_out,
+        "ok": True,
+        "module_id": mod_id,
+        "middle_id": target_mid,
+        "middle_url": new_mid_url,
     }
 
 
-def auto_ble_worker(stop_event: threading.Event):
-    while not stop_event.is_set():
-        with state_lock:
-            run_auto_ble_routing_locked(time.time())
-        stop_event.wait(AUTO_BLE_INTERVAL_S)
-
-
-DASHBOARD_HTML = """<!doctype html>
+TOP_DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Vital Cluster — Dynamic Room Router</title>
+<title>Top Pi — Vital-Sign & Room Control Cluster</title>
 <style>
-  body { background:#0b1120; color:#e2e8f0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; margin:0; padding:18px 22px; }
-  h1 { font-size:20px; margin:0 0 4px 0; color:#f8fafc; }
-  .sub { font-size:12px; color:#94a3b8; margin-bottom:12px; }
-  .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px; }
-  button { border:none; border-radius:6px; padding:7px 13px; font-weight:600; font-size:12px; cursor:pointer; color:#fff; }
-  .btn-purple { background:#7c3aed; }
-  .btn-cyan { background:#0284c7; }
-  .btn-green { background:#059669; }
-  .btn-red { background:#dc2626; }
-  .btn-blue { background:#2563eb; padding:5px 9px; font-size:11px; }
-  .btn-amber { background:#d97706; padding:5px 10px; font-size:11px; margin-top:4px; }
-  .btn-auto { background:#0d9488; padding:5px 9px; font-size:11px; }
-  .btn-dim { opacity:0.55; }
-  .pills { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; font-size:11px; }
-  .pill { background:#1e293b; border:1px solid #334155; border-radius:999px; padding:4px 10px; color:#cbd5e1; }
-  .pill-timer { background:#0c4a6e; border-color:#0284c7; color:#e0f2fe; font-weight:600; }
-  table { width:100%; border-collapse:collapse; background:#111827; border:1px solid #1f2937; border-radius:8px; overflow:hidden; font-size:12px; margin-bottom:20px; }
-  th { background:#1e293b; color:#94a3b8; text-align:left; padding:9px 10px; font-size:11px; border-bottom:1px solid #334155; }
-  td { padding:10px; border-bottom:1px solid #1f2937; vertical-align:middle; }
-  .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:10px; font-weight:700; margin-right:4px; margin-top:3px; }
-  .b-online { background:#1e3a8a; color:#93c5fd; }
-  .b-rec { background:#7f1d1d; color:#fca5a5; }
-  .b-cold { background:#0369a1; color:#e0f2fe; }
-  .b-emo { background:#b91c1c; color:#fee2e2; }
-  .b-norm { background:#065f46; color:#d1fae5; }
-  .b-steady { background:#065f46; color:#6ee7b7; }
-  .b-conflict { background:#991b1b; color:#fecaca; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:14px; }
-  .card { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:12px 14px; }
-  .card-hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; font-weight:700; font-size:13px; }
-  .kv { display:flex; justify-content:space-between; align-items:center; font-size:11px; padding:3px 0; color:#cbd5e1; gap:8px; }
-  .kv span:first-child { color:#94a3b8; white-space:nowrap; }
-  .kv span:last-child { text-align:right; }
-  .env-box { background:#0f172a; border:1px solid #1e293b; border-radius:6px; padding:6px 8px; margin:6px 0; }
-  .color-dot { display:inline-block; width:10px; height:10px; border-radius:50%; border:1px solid #64748b; margin-right:5px; vertical-align:middle; }
-  .steady-txt { color:#34d399; font-weight:600; }
-  .cooldown-txt { color:#fbbf24; font-weight:600; }
-  .move-txt { color:#fbbf24; font-weight:700; }
-  .muted { color:#64748b; }
+  * { box-sizing: border-box; }
+  body { background:#0b1120; color:#e2e8f0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; margin:0; padding:20px; }
+  .header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
+  h1 { font-size:22px; margin:0; }
+  .sub { font-size:12px; color:#94a3b8; margin-top:4px; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; }
+  button { border:none; border-radius:8px; padding:10px 16px; font-size:13px; font-weight:600; cursor:pointer; }
+  .btn-primary { background:#2563eb; color:#fff; }
+  .btn-primary:hover { background:#1d4ed8; }
+  .btn-danger { background:#991b1b; color:#fee2e2; }
+  .btn-danger:hover { background:#7f1d1d; }
+  .section-title { font-size:13px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin:18px 0 10px 0; display:flex; justify-content:space-between; }
+  .mid-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:14px; }
+  .card { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:16px; }
+  .card.online { border-color:#166534; }
+  .card.offline { border-color:#991b1b; background:#181116; }
+  .card-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
+  .mid-name { font-size:18px; font-weight:700; color:#f8fafc; }
+  .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; display:inline-flex; align-items:center; gap:6px; }
+  .badge.on { background:rgba(22,163,74,0.2); color:#4ade80; border:1px solid #166534; }
+  .badge.off { background:rgba(220,38,38,0.2); color:#f87171; border:1px solid #991b1b; }
+  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+  .dot.on { background:#22c55e; }
+  .dot.off { background:#ef4444; }
+  .kv { display:grid; grid-template-columns:125px 1fr; row-gap:5px; font-size:13px; margin-top:8px; }
+  .k { color:#94a3b8; }
+  .v { color:#f1f5f9; font-weight:500; }
+  .swatch { width:12px; height:12px; border-radius:3px; display:inline-block; vertical-align:middle; margin-right:6px; border:1px solid #475569; }
+  .alert { margin-top:10px; padding:6px 10px; border-radius:6px; font-size:12px; background:rgba(234,179,8,0.16); border:1px solid #a16207; color:#fde047; }
+  table { width:100%; border-collapse:collapse; background:#111827; border-radius:12px; overflow:hidden; border:1px solid #1f2937; font-size:13px; }
+  th, td { padding:10px 12px; text-align:left; border-bottom:1px solid #1f2937; }
+  th { background:#0f172a; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em; }
+  select { background:#1e293b; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:5px 8px; font-size:12px; }
+  .toast { position:fixed; bottom:18px; right:18px; background:#1e293b; border:1px solid #334155; color:#f8fafc; padding:10px 14px; border-radius:8px; font-size:13px; display:none; }
 </style>
 </head>
 <body>
-  <h1>Dynamic Room Router & Context Control</h1>
-  <div class="sub" id="subline">Top Pi commands Middle -> Module every 20 mins (+ user Button A anytime).</div>
-  <div class="toolbar">
-    <button class="btn-cyan" onclick="postAction('/api/trigger_capture', {})">Trigger Capture Now (All Rooms)</button>
-    <button class="btn-purple" onclick="postAction('/api/check_closest', {})">Check Closest Now</button>
-    <button class="btn-green" onclick="window.location='/api/export_zip'">Download All Experiment Data (.ZIP)</button>
-    <button class="btn-red" onclick="resetAll()">Initialize (Clear All Data)</button>
+  <div class="header">
+    <div>
+      <h1 id="top-title">Top Pi — Cluster Control & Monitoring</h1>
+      <div class="sub" id="top-sub">Loading cluster state...</div>
+    </div>
+    <div class="actions">
+      <button class="btn-primary" onclick="triggerCapture()">Trigger Capture Now (All Rooms)</button>
+      <button class="btn-danger" onclick="resetCluster()">Initialize (Clear All Data)</button>
+    </div>
   </div>
-  <div class="pills" id="pills"></div>
+
+  <div class="section-title">
+    <span>Middle Nodes (Room Controllers — 45s Heartbeat Timeout)</span>
+    <span id="mid-summary">-</span>
+  </div>
+  <div class="mid-grid" id="mid-grid"></div>
+
+  <div class="section-title">
+    <span>Participant Nodes (Bottom Pis)</span>
+    <span id="mod-summary">-</span>
+  </div>
   <table>
     <thead>
       <tr>
-        <th>Participant (MOD)</th>
-        <th>Capture Status</th>
+        <th>Module</th>
+        <th>Status</th>
         <th>Assigned Room</th>
-        <th>Mode</th>
-        <th>Live BLE Signal</th>
-        <th>Vitals, Comfort & Stress</th>
-        <th>Adaptability / Priority</th>
-        <th>Movement Recommendation</th>
-        <th>Switch Room</th>
+        <th>BLE Proximity</th>
+        <th>Recording</th>
+        <th>EDA (2m)</th>
+        <th>BPM</th>
+        <th>Resp/min</th>
+        <th>Body °C</th>
+        <th>Adaptability</th>
       </tr>
     </thead>
-    <tbody id="mod-rows"></tbody>
+    <tbody id="mod-tbody"></tbody>
   </table>
-  <h2 style="font-size:14px;margin:0 0 10px 0;color:#cbd5e1;">Room Context Vectors, Cosine Similarity & Environment Control</h2>
-  <div class="cards" id="room-cards"></div>
+
+  <div class="toast" id="toast"></div>
 
 <script>
-let schedBaseRem = 1200;
-let schedFetchedAt = Date.now();
-let schedSeq = 0;
-
-function fmtCountdown(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const mm = String(Math.floor(s / 60)).padStart(2, '0');
-  const ss = String(s % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 3500);
 }
 
-async function postAction(url, body) {
-  await fetch(url, {
+async function triggerCapture() {
+  const res = await fetch('/api/trigger_capture', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(body || {})
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: 'top_dashboard' })
   });
+  const d = await res.json();
+  showToast(`Capture Command #${d.command_id} sent to online Middle Pis.`);
   refresh();
 }
-function resetAll() {
-  if (!confirm('Clear all experiment readings, room assignments, and move cooldowns?')) return;
-  if (!confirm('Confirm again: Initialize and delete current session data?')) return;
-  postAction('/api/reset', {});
+
+async function resetCluster() {
+  if (!confirm('Clear all recorded data and reset all rooms to Standby?')) return;
+  await fetch('/api/reset', { method: 'POST' });
+  showToast('Cluster reset complete.');
+  refresh();
 }
-function fmtBle(ble) {
-  const keys = Object.keys(ble || {}).sort();
-  if (!keys.length) return '<span class="muted">No BLE beacon detected yet</span>';
-  return keys.map(k => `${k}: ${ble[k]} dBm`).join(' | ');
-}
-function fmtVitals(r) {
-  if (!r) return '<span class="muted">Waiting for capture...</span>';
-  const eda = r.eda_peaks_2min ?? '-';
-  const hr = r.mean_bpm != null ? Number(r.mean_bpm).toFixed(1) + ' bpm' : '-';
-  const rr = r.resp_rate_min != null ? Math.round(r.resp_rate_min) + '/m' : '-';
-  const temp = r.mean_temp_c != null ? r.mean_temp_c + '° C' : '-';
-  const sens = (Number(r.mean_temp_c || 36) < 36.0) ? 'Cold-Sensitive' : 'Warm-Sensitive';
-  const emo = r.dominant_emotion || 'Normal';
-  const emoCls = emo === 'Normal' ? 'b-norm' : 'b-emo';
-  return `<div>EDA:${eda} | HR:${hr} | RR:${rr} | Temp:${temp}</div>
-          <div><span class="badge b-cold">${sens}</span><span class="badge ${emoCls}">${emo}</span></div>`;
-}
-function fmtAdapt(r, priMap, modId) {
-  if (!r) return '<span class="muted">Waiting for capture...</span>';
-  const sc = r.adaptability_score != null ? Number(r.adaptability_score).toFixed(3) : '-';
-  const pri = priMap && priMap[modId] != null ? Number(priMap[modId]).toFixed(3) : '-';
-  const z = Array.isArray(r.norm_vec) ? '[' + r.norm_vec.map(v => Number(v).toFixed(2)).join(', ') + ']' : '-';
-  return `<div>Score: ${sc} | Pri: ${pri}</div><div class="muted">Z: ${z}</div>`;
-}
-function tickTimers() {
-  const nowMs = Date.now();
-  document.querySelectorAll('.b-rec[data-rec-base]').forEach(el => {
-    const base = Number(el.getAttribute('data-rec-base') || 0);
-    const fetched = Number(el.getAttribute('data-rec-fetched') || nowMs);
-    const sec = Math.max(0, Math.floor(base + (nowMs - fetched) / 1000));
-    el.textContent = `Recording (${sec}s)`;
+
+async function assignRoom(modId, midId) {
+  await fetch('/api/assign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ module_id: modId, middle_id: midId })
   });
-  const timerPill = document.getElementById('next-cap-pill');
-  if (timerPill) {
-    const rem = Math.max(0, schedBaseRem - (nowMs - schedFetchedAt) / 1000);
-    timerPill.textContent = `Next 20m Capture Cmd (#${schedSeq + 1}): ${fmtCountdown(rem)}`;
-  }
+  showToast(`${modId} assigned to ${midId || 'Unassigned'}.`);
+  refresh();
 }
+
 async function refresh() {
-  const res = await fetch('/api/state');
-  const data = await res.json();
-  const fetchedAtMs = Date.now();
-  const mids = Object.values(data.middle_nodes || {});
-  const mods = Object.values(data.participants || {});
-  const cd = data.cooldown_config || {rounds: 3};
-  const sched = data.capture_scheduler || {interval_s: 1200, next_in_s: 1200, command_seq: 0};
+  try {
+    const res = await fetch('/api/state');
+    const d = await res.json();
+    document.getElementById('top-title').textContent = `${d.top_id} — Cluster Control & Monitoring`;
+    const lastCap = d.last_capture ? ` | Last Capture #${d.last_capture.command_id} @ ${d.last_capture.issued_at}` : '';
+    document.getElementById('top-sub').textContent = `Updated: ${d.timestamp} | Uptime: ${Math.floor(d.uptime_s)}s${lastCap}`;
 
-  schedBaseRem = Number(sched.next_in_s || 0);
-  schedFetchedAt = fetchedAtMs;
-  schedSeq = Number(sched.command_seq || 0);
+    const mids = d.middle_nodes || {};
+    const midKeys = Object.keys(mids).sort();
+    let midOnline = 0;
 
-  const mins = Math.round(Number(sched.interval_s || 1200) / 60);
-  document.getElementById('subline').textContent =
-    `Master 20m clock on Top Pi (every ${mins} min -> Middle -> Module; user Button A also allowed anytime). Cooldown: ${cd.rounds} rounds.`;
+    document.getElementById('mid-grid').innerHTML = midKeys.map(k => {
+      const m = mids[k] || {};
+      const on = Boolean(m.online);
+      if (on) midOnline++;
+      const ctx = m.context_analysis || {};
+      const ctrl = ctx.room_control || {};
+      const seenTxt = (m.last_seen_ago_s !== null && m.last_seen_ago_s !== undefined)
+        ? `${m.last_seen_ago_s}s ago`
+        : 'Never connected';
+      const tempTxt = (m.rm_temp_c !== undefined && m.rm_temp_c !== null)
+        ? `${m.rm_temp_c}°C (${m.rm_temp_source || 'default'}) → AC ${ctrl.ac_target_temp_c ?? 22}°C`
+        : '-';
+      const modsTxt = (m.active_module_ids && m.active_module_ids.length)
+        ? m.active_module_ids.join(', ')
+        : 'None';
+      const cdTxt = ctrl.cooldown_remaining_s > 0
+        ? ` (Cooldown: ${Math.ceil(ctrl.cooldown_remaining_s)}s${ctrl.pending_setting ? ', queued: ' + ctrl.pending_setting : ''})`
+        : '';
+      const conflictHtml = ctx.conflict_detected
+        ? `<div class="alert">Conflict detected — Outlier: <strong>${ctx.conflict_outlier}</strong></div>`
+        : '';
 
-  const pills = mids.map(m =>
-    `<span class="pill">${m.middle_id}: ${m.ip} (${m.active_bottom_count} active)</span>`
-  );
-  const recTxt = (data.recording_now && data.recording_now.length) ? data.recording_now.join(', ') : 'None';
-  pills.push(`<span class="pill">Recording Now: ${recTxt}</span>`);
-  pills.push(`<span class="pill pill-timer" id="next-cap-pill">Next 20m Capture Cmd (#${schedSeq + 1}): ${fmtCountdown(schedBaseRem)}</span>`);
-  document.getElementById('pills').innerHTML = pills.join('');
+      return `<div class="card ${on ? 'online' : 'offline'}">
+        <div class="card-top">
+          <span class="mid-name">${k}</span>
+          <span class="badge ${on ? 'on' : 'off'}"><span class="dot ${on ? 'on' : 'off'}"></span>${on ? 'ONLINE' : 'OFFLINE'}</span>
+        </div>
+        <div class="kv">
+          <div class="k">Heartbeat:</div><div class="v">${seenTxt}${m.ip ? ' (' + m.ip + ')' : ''}</div>
+          <div class="k">Room Temp:</div><div class="v">${tempTxt}</div>
+          <div class="k">Emotion Mode:</div><div class="v">${ctrl.device_setting || 'Standby'}${cdTxt}</div>
+          <div class="k">Music Loop:</div><div class="v">${ctrl.music || 'None (Standby)'}</div>
+          <div class="k">Light / Aroma:</div><div class="v"><span class="swatch" style="background:${ctrl.color_hex || '#1e293b'}"></span>${ctrl.color || 'Off'} / ${ctrl.aroma || 'Off'}</div>
+          <div class="k">Participants:</div><div class="v">${modsTxt}</div>
+        </div>
+        ${conflictHtml}
+      </div>`;
+    }).join('');
+    document.getElementById('mid-summary').textContent = `${midOnline} / ${midKeys.length} Online`;
 
-  const midIds = mids.map(m => m.middle_id);
-  const rowsHtml = mods.map(p => {
-    const r = p.latest_reading;
-    const assigned = p.assigned_room || 'UNASSIGNED';
-    const midCtx = (data.middle_nodes[assigned] || {}).context_analysis || {};
-    const priMap = midCtx.priority_weights || {};
-    const baseSec = Number(p.recording_elapsed_s || 0);
-    const statusBadge = p.is_recording
-      ? `<span class="badge b-rec" data-rec-base="${baseSec}" data-rec-fetched="${fetchedAtMs}">Recording (${Math.floor(baseSec)}s)</span>`
-      : `<span class="badge b-online">${p.online ? 'Online (Idle)' : 'Offline'}</span>`;
+    const parts = d.participants || {};
+    const modKeys = Object.keys(parts).sort();
+    let modOnline = 0;
 
-    const rec = p.recommendation || {};
-    let recHtml = `<span class="steady-txt">${rec.label || 'Steady (No move)'}</span>`;
-    if (rec.cooldown_active) {
-      recHtml = `<span class="cooldown-txt">${rec.label}</span>`;
-    } else if (rec.should_move && rec.target_room) {
-      recHtml = `<div class="move-txt">${rec.label}</div>
-                 <div class="muted" style="font-size:11px;">${rec.reason || ''}</div>
-                 <button class="btn-amber" onclick="postAction('/api/move', {module_id:'${p.module_id}', target_room:'${rec.target_room}'})">Apply Move</button>`;
-    }
+    document.getElementById('mod-tbody').innerHTML = modKeys.map(k => {
+      const p = parts[k] || {};
+      const on = Boolean(p.online);
+      if (on) modOnline++;
+      const r = p.latest_reading || {};
+      const curRoom = p.assigned_middle || p.attached_middle || '';
+      const bleEntries = Object.entries(p.ble_rssi || {}).map(([m, v]) => `${m}:${v}`).join(' ');
+      const bleTxt = bleEntries ? `${bleEntries}${p.nearest_middle_ble ? ' (Near: ' + p.nearest_middle_ble + ')' : ''}` : '-';
+      const recTxt = p.is_recording ? `REC (${Math.round(p.recording_elapsed_s || 0)}s)` : 'Idle';
 
-    const roomBtns = midIds.map(mId =>
-      `<button class="btn-blue ${assigned === mId && p.mode === 'manual' ? '' : 'btn-dim'}"
-        onclick="postAction('/api/switch_room', {module_id:'${p.module_id}', room:'${mId}', mode:'manual'})">${mId}</button>`
-    ).join(' ');
-    const autoBtn = `<button class="btn-auto ${p.mode === 'auto' ? '' : 'btn-dim'}"
-      onclick="postAction('/api/switch_room', {module_id:'${p.module_id}', mode:'auto'})">AUTO (BLE)</button>`;
+      const opts = [''].concat(midKeys).map(opt => {
+        const label = opt || 'Unassigned';
+        const sel = (opt === curRoom) ? 'selected' : '';
+        return `<option value="${opt}" ${sel}>${label}</option>`;
+      }).join('');
 
-    return `<tr>
-      <td><strong>${p.module_id}</strong></td>
-      <td>${statusBadge}</td>
-      <td><strong>${assigned}</strong></td>
-      <td>${p.mode}</td>
-      <td>${fmtBle(p.ble_signals)}</td>
-      <td>${fmtVitals(r)}</td>
-      <td>${fmtAdapt(r, priMap, p.module_id)}</td>
-      <td>${recHtml}</td>
-      <td>${roomBtns} ${autoBtn}</td>
-    </tr>`;
-  }).join('');
-  document.getElementById('mod-rows').innerHTML = rowsHtml || '<tr><td colspan="9" class="muted">No participants connected yet.</td></tr>';
-
-  const cardsHtml = mids.map(m => {
-    const ctx = m.context_analysis || {};
-    const conflict = Boolean(ctx.conflict_detected);
-    const outlier = ctx.conflict_outlier || '';
-    const badge = conflict
-      ? `<span class="badge b-conflict">CONFLICT DETECTED (${outlier})</span>`
-      : `<span class="badge b-steady">STEADY STATE</span>`;
-    const activeMods = (m.active_module_ids && m.active_module_ids.length) ? m.active_module_ids.join(', ') : 'None';
-    const crowd = (m.active_bottom_count / 10).toFixed(1);
-    const ctrl = ctx.room_control || {};
-    const ew = (ctx.strategy_vectors || {})['Equality With Weight'] || [0,0,0,0];
-    const cos = ctx.cosine_similarity || {};
-    const srcTag = m.rm_temp_source === 'microbit' ? ' (micro:bit)' : '';
-    const colorHex = ctrl.color_hex || '#1e293b';
-
-    return `<div class="card">
-      <div class="card-hdr"><span>${m.middle_id} (${m.ip})</span>${badge}</div>
-      <div class="kv"><span>Active MODs</span><span>${activeMods}</span></div>
-      <div class="kv"><span>Room Temp / Crowdedness</span><span>${m.rm_temp_c}° C${srcTag} / ${crowd}</span></div>
-      <div class="kv"><span>AC Target / Emotion State</span><span>${ctrl.ac_target_temp_c ?? 22}°C / <strong>${ctrl.device_setting ?? 'Standby'}</strong></span></div>
-      <div class="env-box">
-        <div class="kv"><span>Music (Loop)</span><span><strong>${ctrl.music ?? 'None (Standby)'}</strong></span></div>
-        <div class="kv"><span>Color (Projector)</span><span><span class="color-dot" style="background:${colorHex}"></span><strong>${ctrl.color ?? 'Off'}</strong></span></div>
-        <div class="kv"><span>Aroma</span><span><strong>${ctrl.aroma ?? 'Off'}</strong></span></div>
-      </div>
-      <div class="kv"><span>Group Context (Eq+Wt)</span><span>[${ew.join(', ')}]</span></div>
-      <div class="kv"><span>CosSim (Equality)</span><span>${cos.Equality ?? '-'}</span></div>
-      <div class="kv"><span>CosSim (Eq With Weight)</span><span>${cos['Equality With Weight'] ?? '-'}</span></div>
-      <div class="kv"><span>CosSim (Fairness)</span><span>${cos.Fairness ?? '-'}</span></div>
-    </div>`;
-  }).join('');
-  document.getElementById('room-cards').innerHTML = cardsHtml;
+      return `<tr>
+        <td><strong>${k}</strong></td>
+        <td><span class="badge ${on ? 'on' : 'off'}"><span class="dot ${on ? 'on' : 'off'}"></span>${on ? 'ONLINE' : 'OFFLINE'}</span></td>
+        <td><select onchange="assignRoom('${k}', this.value)">${opts}</select></td>
+        <td>${bleTxt}</td>
+        <td>${recTxt}</td>
+        <td>${r.eda_peaks_2min ?? '-'}</td>
+        <td>${r.mean_bpm ?? '-'}</td>
+        <td>${r.resp_rate_min ?? '-'}</td>
+        <td>${r.mean_temp_c ?? '-'}</td>
+        <td>${r.adaptability_score !== undefined ? Number(r.adaptability_score).toFixed(3) : '-'}</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('mod-summary').textContent = `${modOnline} / ${modKeys.length} Online`;
+  } catch (e) {}
 }
+
 refresh();
-setInterval(refresh, 2000);
-setInterval(tickTimers, 1000);
+setInterval(refresh, 2500);
 </script>
 </body>
 </html>
@@ -756,7 +646,7 @@ class TopHandler(BaseHTTPRequestHandler):
         return
 
     def _send_json(self, code: int, body: dict):
-        raw = json.dumps(body, indent=2).encode("utf-8")
+        raw = json.dumps(body).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -772,249 +662,176 @@ class TopHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path in ("/", "/rooms"):
-            self._send_html(DASHBOARD_HTML)
-            return
-
-        if path in ("/api/state", "/api/rooms", "/api/status"):
+        if route in ("/", "/rooms"):
+            self._send_html(TOP_DASHBOARD_HTML)
+        elif route == "/api/state":
             with state_lock:
-                snap = build_cluster_snapshot_locked()
-            self._send_json(200, snap)
-            return
-
-        if path in ("/api/directory", "/api/module"):
-            mod_id = (qs.get("module_id") or [""])[0].strip().upper()
+                payload = build_state_payload_locked()
+            self._send_json(200, payload)
+        elif route == "/api/assignment":
+            mod_id = (qs.get("module_id", [""])[0]).strip().upper()
             with state_lock:
-                snap = build_cluster_snapshot_locked()
-                p_info = snap["participants"].get(mod_id, {})
-                assigned = p_info.get("assigned_room", "UNASSIGNED")
-                mid_url = snap["directory"].get(assigned, "")
-                rec = p_info.get("recommendation", {"should_move": False, "target_room": None})
-            self._send_json(
-                200,
-                {
-                    "top_id": TOP_ID,
-                    "directory": snap["directory"],
-                    "assigned_room": assigned,
-                    "middle_url": mid_url,
-                    "recommendation": rec,
-                },
-            )
-            return
-
-        if path == "/api/export_zip":
-            OUT_DIR.mkdir(exist_ok=True)
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for p in sorted(OUT_DIR.glob("*")):
-                    if p.is_file():
-                        zf.write(p, arcname=p.name)
-                with state_lock:
-                    snap = build_cluster_snapshot_locked()
-                zf.writestr("cluster_snapshot.json", json.dumps(snap, indent=2))
-            raw = buf.getvalue()
-            fname = f"vital_experiment_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
-
-        self._send_json(404, {"error": "Not found"})
+                payload = build_state_payload_locked()
+            if mod_id:
+                assigned = payload["assignments"].get(mod_id, "")
+                self._send_json(
+                    200,
+                    {
+                        "module_id": mod_id,
+                        "middle_id": assigned,
+                        "middle_url": payload["middle_urls"].get(assigned, ""),
+                    },
+                )
+            else:
+                self._send_json(
+                    200,
+                    {
+                        "assignments": payload["assignments"],
+                        "middle_urls": payload["middle_urls"],
+                    },
+                )
+        else:
+            self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
-        global last_capture_cmd_ts, next_capture_cmd_ts
+        route = urllib.parse.urlsplit(self.path).path
         length = int(self.headers.get("Content-Length", "0"))
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            data = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
         except json.JSONDecodeError:
             self._send_json(400, {"error": "Invalid JSON"})
             return
 
         client_ip = self.client_address[0]
-        now = time.time()
+        now_mono = time.monotonic()
 
-        if self.path == "/api/trigger_capture":
-            source = str(payload.get("source") or "manual_top").strip()
-            info = dispatch_capture_command(source=source)
-            self._send_json(200, {"ok": True, **info})
-            return
-
-        if self.path == "/api/ble_scan":
-            mid_id = str(payload.get("middle_id", "")).strip().upper()
-            readings = payload.get("readings") or {}
-            if not mid_id or not isinstance(readings, dict):
-                self._send_json(400, {"error": "Invalid ble_scan payload"})
-                return
-            with state_lock:
-                for raw_mod, rssi in readings.items():
-                    mod_id = str(raw_mod).strip().upper()
-                    ensure_participant_locked(mod_id)
-                    ble_table.setdefault(mod_id, {})[mid_id] = {
-                        "rssi": float(rssi),
-                        "ts": now,
-                    }
-            self._send_json(200, {"ok": True})
-            return
-
-        if self.path == "/api/middle":
-            mid_id = str(payload.get("middle_id", "")).strip().upper()
-            if not mid_id:
+        if route == "/api/middle":
+            mid = str(data.get("middle_id", "")).strip().upper()
+            if not mid:
                 self._send_json(400, {"error": "Missing middle_id"})
                 return
-            listen_port = int(payload.get("listen_port", 8001))
-            event_type = str(payload.get("event", "sync"))
-            trigger_mod = str(payload.get("trigger_module", "")).strip().upper()
+
+            packet = dict(data)
+            packet["ip"] = client_ip
 
             with state_lock:
-                middle_nodes[mid_id] = {
-                    "middle_id": mid_id,
-                    "ip": client_ip,
-                    "url": f"http://{client_ip}:{listen_port}",
-                    "last_seen": now,
-                    "rm_temp_c": payload.get("rm_temp_c", 23.0),
-                    "rm_temp_source": payload.get("rm_temp_source", "default"),
-                    "recording_module_ids": payload.get("recording_module_ids", []),
-                    "context_analysis": payload.get("context_analysis", {}),
-                }
+                was_offline = (
+                    mid not in middle_last_seen_mono
+                    or (now_mono - middle_last_seen_mono[mid]) > MIDDLE_OFFLINE_TIMEOUT_S
+                )
+                middle_records[mid] = packet
+                middle_last_seen_mono[mid] = now_mono
+                middle_last_seen_iso[mid] = datetime.now().isoformat(timespec="seconds")
 
-                b_nodes = payload.get("bottom_nodes") or {}
-                for raw_mod, b_info in b_nodes.items():
-                    mod_id = str(raw_mod).strip().upper()
-                    p = ensure_participant_locked(mod_id)
-                    p["ip"] = b_info.get("ip", p["ip"])
-                    p["last_seen"] = now
-                    p["sim_mode"] = bool(b_info.get("sim_mode", False))
+            if was_offline:
+                print(f"[{TOP_ID}] Middle node ONLINE: {mid} ({client_ip})")
 
-                    prev_rec = bool(p.get("is_recording", False))
-                    new_rec = bool(b_info.get("is_recording", False))
-                    rep_elapsed = float(b_info.get("recording_elapsed_s", 0.0))
-                    p["is_recording"] = new_rec
-                    if new_rec:
-                        if not prev_rec or p.get("recording_started_at") is None or rep_elapsed > 0:
-                            p["recording_started_at"] = now - rep_elapsed
-                        p["recording_elapsed_s"] = max(rep_elapsed, now - float(p["recording_started_at"]))
-                    else:
-                        p["recording_started_at"] = None
-                        p["recording_elapsed_s"] = 0.0
-
-                    if p["assigned_room"] == "UNASSIGNED":
-                        assign_room_locked(mod_id, mid_id, source="initial-attach")
-
-                    latest_r = b_info.get("latest_reading")
-                    if isinstance(latest_r, dict):
-                        p["latest_reading"] = latest_r
-                        move_cooldown.record_capture_round(mod_id, latest_r)
-
-                if event_type == "reading" and trigger_mod:
-                    rec = compute_recommendation_locked(trigger_mod)
-                    ctx = payload.get("context_analysis") or {}
-                    append_event_csv(
-                        {
-                            "timestamp": payload.get("timestamp", datetime.now().isoformat(timespec="seconds")),
-                            "event": event_type,
-                            "middle_id": mid_id,
-                            "module_id": trigger_mod,
-                            "assigned_room": participants.get(trigger_mod, {}).get("assigned_room", ""),
-                            "rm_temp_c": payload.get("rm_temp_c", ""),
-                            "conflict_detected": ctx.get("conflict_detected", False),
-                            "conflict_outlier": ctx.get("conflict_outlier", ""),
-                            "recommended_room": rec.get("target_room") or "",
-                            "reason": rec.get("reason") or rec.get("label") or "",
-                        }
-                    )
+            event = str(packet.get("event", ""))
+            if event in ("reading", "detach", "reset"):
+                append_top_csv(packet)
 
             self._send_json(200, {"ok": True, "top_id": TOP_ID})
-            return
 
-        if self.path == "/api/move":
-            mod_id = str(payload.get("module_id", "")).strip().upper()
-            target_room = str(payload.get("target_room", "")).strip().upper()
-            if not mod_id or not target_room:
-                self._send_json(400, {"error": "Missing module_id or target_room"})
-                return
-            with state_lock:
-                p = ensure_participant_locked(mod_id)
-                p["mode"] = "manual"
-                assign_room_locked(mod_id, target_room, source="apply-move")
-                append_event_csv(
-                    {
-                        "timestamp": datetime.now().isoformat(timespec="seconds"),
-                        "event": "apply_move",
-                        "middle_id": target_room,
-                        "module_id": mod_id,
-                        "assigned_room": target_room,
-                        "reason": "User clicked Apply Move",
-                    }
-                )
-            self._send_json(200, {"ok": True, "module_id": mod_id, "assigned_room": target_room})
-            return
-
-        if self.path == "/api/switch_room":
-            mod_id = str(payload.get("module_id", "")).strip().upper()
-            mode = str(payload.get("mode", "manual")).strip().lower()
-            room = str(payload.get("room", "")).strip().upper()
+        elif route in ("/api/heartbeat", "/api/register"):
+            mod_id = str(data.get("module_id", "")).strip().upper()
             if not mod_id:
                 self._send_json(400, {"error": "Missing module_id"})
                 return
-            with state_lock:
-                p = ensure_participant_locked(mod_id)
-                p["mode"] = "auto" if mode == "auto" else "manual"
-                if p["mode"] == "manual" and room:
-                    assign_room_locked(mod_id, room, source="manual-switch")
-                elif p["mode"] == "auto":
-                    run_auto_ble_routing_locked(now, target_mod=mod_id)
-            self._send_json(200, {"ok": True, "module_id": mod_id, "mode": p["mode"]})
-            return
 
-        if self.path == "/api/check_closest":
             with state_lock:
-                moved = run_auto_ble_routing_locked(now)
-            self._send_json(200, {"ok": True, "moved": moved})
-            return
+                rec = participant_records.setdefault(mod_id, {"module_id": mod_id})
+                rec["ip"] = client_ip
+                if "is_recording" in data:
+                    rec["is_recording"] = bool(data["is_recording"])
+                if "recording_elapsed_s" in data:
+                    rec["recording_elapsed_s"] = float(data["recording_elapsed_s"])
+                if isinstance(data.get("latest_reading"), dict):
+                    rec["latest_reading"] = data["latest_reading"]
+                participant_last_seen_mono[mod_id] = now_mono
 
-        if self.path == "/api/reset":
+                assigned = room_assignments.get(mod_id, "")
+                m_info = middle_records.get(assigned) if assigned else None
+                mid_url = (
+                    f"http://{m_info['ip']}:{m_info.get('listen_port', MIDDLE_CONTROL_PORT)}"
+                    if (m_info and m_info.get("ip"))
+                    else ""
+                )
+
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "top_id": TOP_ID,
+                    "module_id": mod_id,
+                    "middle_id": assigned,
+                    "middle_url": mid_url,
+                },
+            )
+
+        elif route == "/api/ble_scan":
+            mid = str(data.get("middle_id", "")).strip().upper()
+            readings = data.get("readings")
+            if not mid or not isinstance(readings, dict):
+                self._send_json(400, {"error": "Invalid ble_scan payload"})
+                return
+
             with state_lock:
-                mid_urls = [m["url"] for m in middle_nodes.values() if m.get("url")]
-                for p in participants.values():
-                    p["latest_reading"] = None
-                    p["is_recording"] = False
-                    p["recording_started_at"] = None
-                    p["recording_elapsed_s"] = 0.0
-                move_cooldown.clear()
-                last_capture_cmd_ts = now
-                next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
-            for url in mid_urls:
-                post_json(f"{url}/api/reset", {}, timeout=2.5)
+                middle_last_seen_mono[mid] = now_mono
+                middle_last_seen_iso[mid] = datetime.now().isoformat(timespec="seconds")
+                if mid not in middle_records:
+                    middle_records[mid] = {"middle_id": mid, "ip": client_ip}
+                for mod_raw, rssi_val in readings.items():
+                    mod_id = str(mod_raw).strip().upper()
+                    if mod_id.startswith("MOD-"):
+                        try:
+                            ble_rssi.setdefault(mod_id, {})[mid] = {
+                                "rssi": int(rssi_val),
+                                "ts_mono": now_mono,
+                            }
+                        except (TypeError, ValueError):
+                            pass
+
             self._send_json(200, {"ok": True})
-            return
 
-        self._send_json(404, {"error": "Not found"})
+        elif route == "/api/assign":
+            mod_id = str(data.get("module_id", "")).strip().upper()
+            target_mid = str(data.get("middle_id", "")).strip().upper()
+            if not mod_id:
+                self._send_json(400, {"error": "Missing module_id"})
+                return
+            res = assign_participant_room(mod_id, target_mid)
+            self._send_json(200, res)
+
+        elif route == "/api/trigger_capture":
+            target_mid = str(data.get("middle_id", "")).strip().upper()
+            source = str(data.get("source", "top_dashboard"))
+            res = trigger_all_captures(source=source, target_middle=target_mid)
+            self._send_json(200, res)
+
+        elif route == "/api/reset":
+            res = reset_entire_cluster()
+            self._send_json(200, res)
+
+        else:
+            self._send_json(404, {"error": "Not found"})
 
 
 def main():
     OUT_DIR.mkdir(exist_ok=True)
-    stop_event = threading.Event()
-    threading.Thread(target=auto_ble_worker, args=(stop_event,), daemon=True).start()
-    threading.Thread(target=scheduled_capture_worker, args=(stop_event,), daemon=True).start()
-
     server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), TopHandler)
     print(
-        f"[{TOP_ID}] Top Cluster Coordinator listening on 0.0.0.0:{LISTEN_PORT} "
-        f"(20m capture interval: {CAPTURE_INTERVAL_S}s | Move cooldown: {MOVE_COOLDOWN_ROUNDS} rounds)"
+        f"[{TOP_ID}] Listening on 0.0.0.0:{LISTEN_PORT} "
+        f"(Expected Middle Pis: {EXPECTED_MIDDLE_IDS}, Offline timeout: {int(MIDDLE_OFFLINE_TIMEOUT_S)}s)"
     )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Top Node.")
     finally:
-        stop_event.set()
         server.server_close()
 
 
