@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -273,6 +274,35 @@ class RoomEnvironmentController:
 
         return dict(self._current_ctrl)
 
+    def _set_hdmi_color(self, hex_color: str):
+        fb = Path("/dev/fb0")
+        if not fb.exists():
+            return
+        try:
+            blink = Path("/sys/class/graphics/fbcon/cursor_blink")
+            if blink.exists():
+                blink.write_text("0")
+            tty1 = Path("/dev/tty1")
+            if tty1.exists():
+                tty1.write_bytes(b"\033[?25l")
+
+            w, h = map(int, Path("/sys/class/graphics/fb0/virtual_size").read_text().strip().split(","))
+            bpp = int(Path("/sys/class/graphics/fb0/bits_per_pixel").read_text().strip())
+            stride = int(Path("/sys/class/graphics/fb0/stride").read_text().strip())
+
+            hc = (hex_color or "#000000").lstrip("#")
+            r, g, b = int(hc[0:2], 16), int(hc[2:4], 16), int(hc[4:6], 16)
+            if bpp == 32:
+                px = bytes([b, g, r, 0xFF])
+            elif bpp == 16:
+                px = struct.pack("<H", ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
+            else:
+                return
+            row = (px * w)[:stride].ljust(stride, b"\x00")
+            fb.write_bytes(row * h)
+        except Exception as e:
+            print(f"[{MIDDLE_ID}] HDMI framebuffer warning: {e}")
+
     def _stop_music_locked(self):
         if self._audio_proc is not None:
             if self._audio_proc.poll() is None:
@@ -286,6 +316,8 @@ class RoomEnvironmentController:
 
     def _dispatch_hardware_hooks(self, ctrl: dict):
         setting = ctrl.get("device_setting", "Standby")
+        hdmi_hex = "#000000" if setting == "Standby" else ctrl.get("color_hex", "#000000")
+        self._set_hdmi_color(hdmi_hex)
         track_path = self._active_track_path
         alsa_dev = os.getenv("ALSA_DEVICE", "").strip()
 
@@ -330,6 +362,7 @@ class RoomEnvironmentController:
         self._current_ctrl = self._build_payload(
             "Standby", 25.0, changed=False, cooldown_remaining_s=0.0, pending_setting=None
         )
+        self._set_hdmi_color("#000000")
         with self._audio_lock:
             self._stop_music_locked()
 
