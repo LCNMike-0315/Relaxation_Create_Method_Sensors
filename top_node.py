@@ -42,8 +42,6 @@ BLE_HYSTERESIS_DBM = float(os.getenv("BLE_HYSTERESIS_DBM", "4.0"))
 # Top Pi is the ONLY node that counts the 20-minute capture interval (1200s)
 CAPTURE_INTERVAL_S = float(os.getenv("CAPTURE_INTERVAL_S", "1200.0"))
 
-# Post-move cooldown filter: suppress repeat move suggestions for N capture rounds
-MOVE_COOLDOWN_ROUNDS = int(os.getenv("MOVE_COOLDOWN_ROUNDS", "3"))
 
 COSINE_CONFLICT_THRESHOLD = float(os.getenv("COSINE_CONFLICT_THRESHOLD", "0.95"))
 BODY_TEMP_THRESHOLD_C = float(os.getenv("BODY_TEMP_THRESHOLD_C", "36.0"))
@@ -66,86 +64,10 @@ def research_log(event: str, **fields):
 
 
 
-def _reading_signature(r: dict | None) -> str:
-    if not isinstance(r, dict) or not r:
-        return ""
-    if r.get("timestamp"):
-        return str(r["timestamp"])
-    return json.dumps(
-        {
-            "eda": r.get("eda_peaks_2min"),
-            "bpm": r.get("mean_bpm"),
-            "rr": r.get("resp_rate_min"),
-            "temp": r.get("mean_temp_c"),
-            "score": r.get("adaptability_score"),
-        },
-        sort_keys=True,
-    )
-
-
-class MoveCooldownTracker:
-    """Prevents recommending another room move until N capture rounds complete after a move."""
-
-    def __init__(self):
-        # mod_id -> {"from_room": str, "to_room": str, "rounds": int, "last_reading_sig": str}
-        self._state: dict[str, dict] = {}
-
-    def record_move(
-        self,
-        mod_id: str,
-        old_room: str | None,
-        new_room: str | None,
-        current_reading: dict | None = None,
-    ):
-        if not old_room or not new_room or old_room == "UNASSIGNED" or old_room == new_room:
-            return
-        self._state[mod_id] = {
-            "from_room": old_room,
-            "to_room": new_room,
-            "rounds": 0,
-            "last_reading_sig": _reading_signature(current_reading),
-        }
-        print(
-            f"[{TOP_ID}] Cooldown started for {mod_id}: moved {old_room} -> {new_room} "
-            f"(locked for {MOVE_COOLDOWN_ROUNDS} rounds)"
-        )
-
-    def record_capture_round(self, mod_id: str, reading: dict | None):
-        entry = self._state.get(mod_id)
-        if not entry:
-            return
-        sig = _reading_signature(reading)
-        if not sig:
-            return
-        if sig != entry["last_reading_sig"]:
-            entry["last_reading_sig"] = sig
-            entry["rounds"] += 1
-            research_log("move_cooldown_progress", module_id=mod_id, completed_rounds=entry["rounds"], required_rounds=MOVE_COOLDOWN_ROUNDS, reading_signature=sig)
-            print(
-                f"[{TOP_ID}] Cooldown round progress for {mod_id}: "
-                f"{entry['rounds']}/{MOVE_COOLDOWN_ROUNDS}"
-            )
-
-    def check(self, mod_id: str) -> tuple[bool, str]:
-        entry = self._state.get(mod_id)
-        if not entry:
-            return False, ""
-        rounds = entry["rounds"]
-        if rounds >= MOVE_COOLDOWN_ROUNDS:
-            del self._state[mod_id]
-            return False, ""
-        label = f"Cooldown: Moved -> {entry['to_room']} ({rounds}/{MOVE_COOLDOWN_ROUNDS} rounds)"
-        return True, label
-
-    def clear(self):
-        self._state.clear()
-
-
 state_lock = threading.Lock()
 middle_nodes: dict[str, dict] = {}
 participants: dict[str, dict] = {}
 ble_table: dict[str, dict[str, dict]] = {}  # mod_id -> mid_id -> {"rssi": float, "ts": float}
-move_cooldown = MoveCooldownTracker()
 
 # Master 20-minute scheduler state (only Top Pi counts time)
 capture_command_seq: int = 0
@@ -318,7 +240,6 @@ def assign_room_locked(mod_id: str, new_room: str, source: str = ""):
         return
     p["assigned_room"] = new_room
     research_log("room_assignment", module_id=mod_id, previous_room=old_room, new_room=new_room, source=source, mode=p.get("mode"), latest_reading=p.get("latest_reading"))
-    move_cooldown.record_move(mod_id, old_room, new_room, p.get("latest_reading"))
     if old_room != "UNASSIGNED" and old_room in middle_nodes:
         old_mid = middle_nodes[old_room]
         mid_url = old_mid.get("url", "").rstrip("/")
@@ -356,13 +277,25 @@ def run_auto_ble_routing_locked(now: float, target_mod: str | None = None) -> in
 
         best_mid, best_rssi = max(fresh_rssi.items(), key=lambda kv: kv[1])
         cur_room = p.get("assigned_room", "UNASSIGNED")
+
+        # Reuse the existing BLE location decision (freshest room set,
+        # strongest RSSI, and the existing hysteresis). If the detected
+        # room is the recommended destination, this BLE result confirms it.
+        rec = compute_recommendation_locked(mod_id)
+        recommended_room = str(rec.get("target_room") or "").strip().upper()
+        assignment_source = (
+            "recommendation-ble-confirmed"
+            if rec.get("should_move") and recommended_room == best_mid
+            else "auto-ble"
+        )
+
         if cur_room == "UNASSIGNED" or cur_room not in fresh_rssi:
-            assign_room_locked(mod_id, best_mid, source="auto-ble")
+            assign_room_locked(mod_id, best_mid, source=assignment_source)
             moved_count += 1
         elif best_mid != cur_room:
             cur_rssi = fresh_rssi[cur_room]
             if (best_rssi - cur_rssi) >= BLE_HYSTERESIS_DBM:
-                assign_room_locked(mod_id, best_mid, source="auto-ble")
+                assign_room_locked(mod_id, best_mid, source=assignment_source)
                 moved_count += 1
     return moved_count
 
@@ -392,16 +325,6 @@ def compute_recommendation_locked(mod_id: str) -> dict:
     p = participants.get(mod_id)
     if not p:
         return {"should_move": False, "target_room": None, "label": "Steady (No move)", "reason": ""}
-
-    in_cooldown, cooldown_label = move_cooldown.check(mod_id)
-    if in_cooldown:
-        return {
-            "should_move": False,
-            "target_room": None,
-            "cooldown_active": True,
-            "label": f"Steady ({cooldown_label})",
-            "reason": cooldown_label,
-        }
 
     cur_room = p.get("assigned_room", "UNASSIGNED")
     if cur_room == "UNASSIGNED" or cur_room not in middle_nodes:
@@ -444,7 +367,6 @@ def compute_recommendation_locked(mod_id: str) -> dict:
     return {
         "should_move": True,
         "target_room": best_room,
-        "cooldown_active": False,
         "label": f"Move -> {best_room}",
         "reason": reason,
     }
@@ -533,7 +455,6 @@ def build_cluster_snapshot_locked() -> dict:
         "top_id": TOP_ID,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "middle_stale_s": MIDDLE_STALE_S,
-        "cooldown_config": {"rounds": MOVE_COOLDOWN_ROUNDS},
         "capture_scheduler": {
             "interval_s": CAPTURE_INTERVAL_S,
             "next_in_s": remaining_s,
@@ -709,7 +630,6 @@ async function refresh() {
   const fetchedAtMs = Date.now();
   const mids = Object.values(data.middle_nodes || {});
   const mods = Object.values(data.participants || {});
-  const cd = data.cooldown_config || {rounds: 3};
   const sched = data.capture_scheduler || {interval_s: 1200, next_in_s: 1200, command_seq: 0};
 
   schedBaseRem = Number(sched.next_in_s || 0);
@@ -750,12 +670,10 @@ async function refresh() {
 
     const rec = p.recommendation || {};
     let recHtml = `<span class="steady-txt">${rec.label || 'Steady (No move)'}</span>`;
-    if (rec.cooldown_active) {
-      recHtml = `<span class="cooldown-txt">${rec.label}</span>`;
-    } else if (rec.should_move && rec.target_room) {
+    if (rec.should_move && rec.target_room) {
       recHtml = `<div class="move-txt">${rec.label}</div>
                  <div class="muted" style="font-size:11px;">${rec.reason || ''}</div>
-                 <button class="btn-amber" onclick="postAction('/api/move', {module_id:'${p.module_id}', target_room:'${rec.target_room}'})">Apply Move</button>`;
+                 <button class="btn-amber" onclick="postAction('/api/move', {module_id:'${p.module_id}', target_room:'${rec.target_room}'})">Debug: Apply Move</button>`;
     }
 
     const roomBtns = midIds.map(mId =>
@@ -1005,7 +923,6 @@ class TopHandler(BaseHTTPRequestHandler):
                     latest_r = b_info.get("latest_reading")
                     if isinstance(latest_r, dict):
                         p["latest_reading"] = latest_r
-                        move_cooldown.record_capture_round(mod_id, latest_r)
 
                 if event_type == "reading" and trigger_mod:
                     rec = compute_recommendation_locked(trigger_mod)
@@ -1093,7 +1010,6 @@ class TopHandler(BaseHTTPRequestHandler):
                     p["is_recording"] = False
                     p["recording_started_at"] = None
                     p["recording_elapsed_s"] = 0.0
-                move_cooldown.clear()
                 last_capture_cmd_ts = now
                 next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
             for url in mid_urls:
@@ -1114,7 +1030,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), TopHandler)
     print(
         f"[{TOP_ID}] Top Cluster Coordinator listening on 0.0.0.0:{LISTEN_PORT} "
-        f"(20m capture interval: {CAPTURE_INTERVAL_S}s | Move cooldown: {MOVE_COOLDOWN_ROUNDS} rounds)"
+        f"(20m capture interval: {CAPTURE_INTERVAL_S}s)"
     )
     try:
         server.serve_forever()

@@ -155,8 +155,14 @@ def update_microbit_recommendation_led(move_rec: dict | None, force_send: bool =
         send_microbit_led_cmd("CLEAR", force=force_send)
         return
 
+    # Top Pi recommendation schema uses target_room; current room comes
+    # from the Module Pi's current assignment.
     from_mid = str(move_rec.get("from_mid") or cur_mid).strip().upper()
-    to_mid = str(move_rec.get("to_mid") or "").strip().upper()
+    to_mid = str(
+        move_rec.get("target_room")
+        or move_rec.get("to_mid")  # backward compatibility with older Top Pi
+        or ""
+    ).strip().upper()
     cur_num = extract_room_num(from_mid)
     sug_num = extract_room_num(to_mid)
 
