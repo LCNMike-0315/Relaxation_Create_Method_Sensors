@@ -23,9 +23,10 @@ import struct
 import subprocess
 import threading
 import time
+import platform
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -95,6 +96,24 @@ ENVIRONMENT_PRESETS: dict[str, dict[str, str]] = {
         "aroma": "Off",
     },
 }
+
+
+
+# Append-only research event stream. JSONL preserves nested vectors and decision context.
+RESEARCH_EVENTS = OUT_DIR / f"{MIDDLE_ID}_research_events.jsonl"
+_research_log_lock = threading.Lock()
+
+def research_log(event: str, **fields):
+    try:
+        OUT_DIR.mkdir(exist_ok=True)
+        row = {"timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+               "unix_time": time.time(), "monotonic_s": time.monotonic(),
+               "node_type": "middle", "node_id": MIDDLE_ID, "event": event,
+               "thread": threading.current_thread().name, **fields}
+        with _research_log_lock, RESEARCH_EVENTS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except Exception as exc:
+        print(f"[{MIDDLE_ID}] Research log warning: {exc}")
 
 RECEIVED_HEADER = [
     "received_at", "middle_id", "module_id", "duration_s",
@@ -258,6 +277,8 @@ class RoomEnvironmentController:
                 f"Aroma={self._current_ctrl['aroma']} | AC={applied_temp}°C"
             )
             self._dispatch_hardware_hooks(self._current_ctrl)
+            research_log("environment_state_change", state_vector=state_vector, room_temp_c=current_temp_c, has_active_data=has_active_data, previous_state=active_setting, previous_ac_target_c=active_temp, desired_state=desired_setting, applied_state=self._current_ctrl, cooldown_bypassed=bypass_cooldown, music_file=str(self._active_track_path) if self._active_track_path else None)
+            research_log("environment_hardware_dispatch", requested_state=desired_setting, color_hex=self._current_ctrl.get("color_hex"), audio_process_running=bool(self._audio_proc is not None and self._audio_proc.poll() is None), audio_track=str(self._current_track) if self._current_track else None)
         else:
             if (now_mono - self._last_deferred_log_mono) >= 60.0:
                 print(
@@ -272,6 +293,7 @@ class RoomEnvironmentController:
                 cooldown_remaining_s=remaining,
                 pending_setting=desired_setting,
             )
+            research_log("environment_change_deferred", active_state=active_setting, requested_state=desired_setting, cooldown_remaining_s=remaining, state_vector=state_vector, room_temp_c=current_temp_c)
 
         return dict(self._current_ctrl)
 
@@ -663,6 +685,8 @@ def build_group_packet_locked(event_type: str, trigger_module: str | None = None
         rm_temp_source = "default"
 
     context_analysis = compute_room_context_locked(rm_temp_c)
+    if event_type != "status_query":
+        research_log("room_context_calculated", event_type=event_type, trigger_module=trigger_module, room_temp_c=rm_temp_c, room_temp_source=latest_rm_temp_source, active_module_ids=sorted(active_nodes), context_analysis=context_analysis, participant_readings={mid: info.get("latest_reading") for mid, info in active_nodes.items() if info.get("latest_reading") is not None})
 
     readings = [
         info["latest_reading"]
@@ -795,6 +819,7 @@ def microbit_serial_worker(stop_event: threading.Event):
         last_logged_temp: float | None = None
         try:
             with serial.Serial(port, MICROBIT_BAUD, timeout=2.0) as ser:
+                research_log("room_temperature_sensor_connected", port=port, baud=MICROBIT_BAUD)
                 print(f"[{MIDDLE_ID}] micro:bit serial connected on {port} @ {MICROBIT_BAUD} baud")
                 while not stop_event.is_set():
                     raw = ser.readline()
@@ -824,11 +849,13 @@ def microbit_serial_worker(stop_event: threading.Event):
                         print(f"[{MIDDLE_ID}] micro:bit RmTemp updated: {temp_val}°C")
                         last_logged_temp = temp_val
         except Exception as exc:
+            research_log("room_temperature_sensor_error", port=port, error=str(exc))
             print(f"[{MIDDLE_ID}] micro:bit serial disconnected ({exc}); retrying in 3s...")
             stop_event.wait(3.0)
 
 
 def reset_middle_and_bottoms() -> dict:
+    research_log("reset_requested", warning="Reset clears local experiment files and bottom-node data")
     """Clears Middle Pi received CSVs, resets cached readings, and triggers /reset on connected Bottom Pis."""
     with state_lock:
         bottom_targets = {mid: info["ip"] for mid, info in active_nodes.items()}
@@ -838,6 +865,8 @@ def reset_middle_and_bottoms() -> dict:
 
     if OUT_DIR.exists():
         for item in OUT_DIR.iterdir():
+            if item.name.endswith("_research_events.jsonl"):
+                continue
             try:
                 if item.is_dir():
                     shutil.rmtree(item)
@@ -856,6 +885,7 @@ def reset_middle_and_bottoms() -> dict:
         packet = build_group_packet_locked(event_type="reset")
     forward_to_top(packet)
 
+    research_log("reset_completed", reset_bottoms=cleared_bottoms)
     print(f"[{MIDDLE_ID}] Cleared local data and reset bottom nodes: {cleared_bottoms}")
     return {"ok": True, "middle_id": MIDDLE_ID, "cleared_bottoms": cleared_bottoms}
 
@@ -867,6 +897,7 @@ def periodic_top_sync(stop_event: threading.Event):
             packet = build_group_packet_locked(event_type="heartbeat")
         top_url = get_top_url()
         ok = forward_to_top(packet)
+        research_log("top_sync", success=ok, event_type=packet.get("event"), heartbeat_seq=packet.get("heartbeat_seq"), active_bottom_count=packet.get("active_bottom_count"), recording_module_ids=packet.get("recording_module_ids"), top_url=top_url or None)
         if not ok:
             now_mono = time.monotonic()
             if (now_mono - last_warn_mono) >= 60.0:
@@ -900,6 +931,7 @@ def ble_scanner_worker(stop_event: threading.Event):
                             readings[name] = adv.rssi
                     if readings:
                         now = time.time()
+                        research_log("ble_scan", readings=readings, top_url=top_url)
                         if (now - last_log_t) >= 15.0:
                             print(f"[{MIDDLE_ID}] BLE RSSI detected: {readings}")
                             last_log_t = now
@@ -1043,7 +1075,9 @@ class MiddleHandler(BaseHTTPRequestHandler):
         now = time.time()
 
         if self.path == "/api/trigger_capture":
+            research_log("capture_command_received", command=data, client_ip=client_ip)
             res = relay_capture_to_bottoms(data)
+            research_log("capture_command_relay_result", command_id=data.get("command_id"), result=res)
             self._send_json(200, res)
             return
 
@@ -1095,6 +1129,7 @@ class MiddleHandler(BaseHTTPRequestHandler):
             if is_new:
                 print(f"[{MIDDLE_ID}] Bottom node attached: {mod_id} ({client_ip}) | Active count: {count}")
             if immediate_packet is not None:
+                research_log("bottom_recording_state", module_id=mod_id, client_ip=client_ip, is_new=is_new, recording=rec_active, elapsed_s=rec_elapsed, sim_mode=sim_flag, latest_reading=hb_reading)
                 if not is_new:
                     print(f"[{MIDDLE_ID}] {mod_id} recording state -> {'START' if rec_active else 'STOP'}")
                 threading.Thread(target=forward_to_top, args=(immediate_packet,), daemon=True).start()
@@ -1116,6 +1151,7 @@ class MiddleHandler(BaseHTTPRequestHandler):
                 count = len(active_nodes)
 
             if existed and packet is not None:
+                research_log("bottom_detached", module_id=mod_id, reason="room_switch", client_ip=client_ip)
                 print(f"[{MIDDLE_ID}] Bottom node detached (room switch): {mod_id} | Active count: {count}")
                 forward_to_top(packet)
             self._send_json(200, {"ok": True, "middle_id": MIDDLE_ID, "active_count": count})
@@ -1164,7 +1200,9 @@ class MiddleHandler(BaseHTTPRequestHandler):
 
                 packet = build_group_packet_locked(event_type="reading", trigger_module=mod_id)
 
+            research_log("bottom_session_received", client_ip=client_ip, module_id=mod_id, payload=data, room_context=packet.get("context_analysis"), group_summary=packet.get("group_summary"))
             sent_top = forward_to_top(packet)
+            research_log("top_forward_result", module_id=mod_id, success=sent_top, top_url=get_top_url(), event_type="reading")
             gs = packet["group_summary"]
             ctx = packet["context_analysis"]
             print(

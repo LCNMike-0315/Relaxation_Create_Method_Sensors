@@ -19,11 +19,13 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+import platform
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -49,13 +51,39 @@ HISTORY_MAX_LEN = 50
 DEFAULT_BASELINE_MEAN = [20.48, 77.74, 20.71, 36.0]
 DEFAULT_BASELINE_STD = [6.02, 23.48, 5.70, 1.0]
 
-RAW_HEADER = ["pi_time", "mb_ms", "gsr", "bpm", "temp_raw", "temp_c"]
+RAW_HEADER = [
+    "pi_time", "timestamp_utc", "unix_time", "elapsed_s", "session_id",
+    "module_id", "assigned_room", "source_mode", "sample_source",
+    "sample_index", "mb_ms", "gsr", "bpm", "temp_raw", "temp_c"
+]
 SUMMARY_HEADER = [
     "timestamp", "module_id", "assigned_room", "duration_s",
     "eda_peaks_2min", "mean_bpm", "resp_rate_min", "mean_temp_c",
     "norm_eda", "norm_bpm", "norm_resp", "norm_temp",
-    "adaptability_score", "sent_to_middle"
+    "adaptability_score", "sent_to_middle", "session_id", "source_mode",
+    "sample_source", "sample_count", "hardware_sample_count",
+    "fallback_sample_count", "simulated_sample_count", "resp_tracker_ok"
 ]
+
+
+
+# Research audit log: append-only JSONL. This does not alter sensor/control behaviour.
+RESEARCH_EVENTS = OUT_DIR / f"{MODULE_ID}_research_events.jsonl"
+_research_log_lock = threading.Lock()
+
+def research_log(event: str, **fields):
+    try:
+        OUT_DIR.mkdir(exist_ok=True)
+        row = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "unix_time": time.time(), "monotonic_s": time.monotonic(),
+            "node_type": "bottom", "node_id": MODULE_ID, "event": event,
+            "thread": threading.current_thread().name, **fields,
+        }
+        with _research_log_lock, RESEARCH_EVENTS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except Exception as exc:
+        print(f"[{MODULE_ID}] Research log warning: {exc}")
 
 # Grove Temperature Sensor v1.2 (100k NTC thermistor, B=4250)
 B_VALUE = 4250.0
@@ -77,6 +105,8 @@ is_sim_mode: bool = False
 remote_start_pending: bool = False
 remote_stop_pending: bool = False
 current_trigger_source: str = "button_a"
+active_session_id: str = ""
+active_sample_counts: dict = {"hardware": 0, "fallback_sim": 0, "simulated": 0, "invalid_format": 0, "invalid_values": 0}
 
 serial_lock = threading.Lock()
 active_serial: serial.Serial | None = None
@@ -194,6 +224,8 @@ def reset_local_data():
     send_microbit_led_cmd("CLEAR", force=True)
     if OUT_DIR.exists():
         for item in OUT_DIR.iterdir():
+            if item.name.endswith("_research_events.jsonl"):
+                continue
             try:
                 if item.is_dir():
                     shutil.rmtree(item)
@@ -800,7 +832,7 @@ def mean(values: list[float]) -> float:
 
 
 def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: float, trigger_source: str = "button_a"):
-    global latest_payload_cache
+    global latest_payload_cache, active_session_id, active_sample_counts
     if not rows:
         print("  [!] No data rows recorded.")
         sync_dynamic_route(force_led=True)
@@ -828,6 +860,8 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
 
     payload = {
         "timestamp": ts_iso,
+        "session_id": active_session_id,
+        "source_mode": "simulation" if is_sim_mode else "hardware",
         "module_id": MODULE_ID,
         "assigned_room": mid_id,
         "trigger_source": trigger_source,
@@ -854,6 +888,8 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
             OUT_DIR.mkdir(exist_ok=True)
             with open(QUEUE_FILE, "a", encoding="utf-8") as qf:
                 qf.write(json.dumps(payload) + "\n")
+
+    research_log("summary_transmission", session_id=payload.get("session_id"), sent_to_middle=sent_ok, middle_url=middle_url or None, trigger_source=trigger_source)
 
     print("\n" + "=" * 56)
     print(f"MODULE {MODULE_ID} ({mid_id}) [{trigger_source}] — 2-MIN RESULT ({wall_duration_s:.1f}s)")
@@ -888,13 +924,15 @@ def finalize_session(rows: list[tuple], resp_result: dict, wall_duration_s: floa
             norm_vec[3],
             adapt_dict["score"],
             "1" if sent_ok else "0",
+            payload.get("session_id", ""), "simulation" if is_sim_mode else "hardware",
+            "mixed_or_see_raw", len(rows), active_sample_counts.get("hardware", 0), active_sample_counts.get("fallback_sim", 0), active_sample_counts.get("simulated", 0), "1" if resp_result.get("ok", False) else "0",
         ])
 
     sync_dynamic_route(force_led=True)
 
 
 def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrobit | None = None):
-    global remote_start_pending, remote_stop_pending, current_trigger_source
+    global remote_start_pending, remote_stop_pending, current_trigger_source, active_sample_counts
     f = writer = None
     rows = []
     session_start_wall = 0.0
@@ -904,17 +942,23 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
     remote_hw_session = False
     hw_serial_seen = False
     last_fallback_sample_t = 0.0
+    session_id = ""
+    sample_counts = {"hardware": 0, "fallback_sim": 0, "simulated": 0, "invalid_format": 0, "invalid_values": 0}
 
     set_capture_state(False, sim_mode=sim_mode)
     send_microbit_led_cmd("CLEAR", force=True)
 
     def _begin_session(source_label: str, is_remote_hw: bool):
         nonlocal f, writer, rows, session_start_wall, resp_stop_event, resp_thread, resp_result
-        nonlocal remote_hw_session, hw_serial_seen, last_fallback_sample_t
+        nonlocal remote_hw_session, hw_serial_seen, last_fallback_sample_t, session_id, sample_counts
         if f:
             f.close()
         OUT_DIR.mkdir(exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_id = str(uuid.uuid4())
+        global active_session_id
+        active_session_id = session_id
+        sample_counts = {"hardware": 0, "fallback_sim": 0, "simulated": 0, "invalid_format": 0, "invalid_values": 0}
         raw_path = OUT_DIR / f"{MODULE_ID}_raw_{ts}.csv"
 
         f = open(raw_path, "w", newline="")
@@ -940,10 +984,11 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
         resp_thread.start()
         mode_tag = " [SIM]" if sim_mode else ""
         mid_id, _ = get_active_route()
+        research_log("session_start", session_id=session_id, trigger_source=source_label, room_id=mid_id, source_mode="simulation" if sim_mode else "hardware", remote_hardware=bool(is_remote_hw), expected_duration_s=CAPTURE_DURATION_S)
         print(f"[{ts}] START{mode_tag} ({source_label} | Room: {mid_id} LOCKED) -> Recording 2 min...")
 
     def _finish_session():
-        nonlocal f, writer, remote_hw_session
+        nonlocal f, writer, remote_hw_session, session_id, sample_counts
         if writer is None:
             return
         if f:
@@ -962,21 +1007,32 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
             resp_thread.join(timeout=5.0)
 
         print("STOP received (room unlocked).")
+        active_sample_counts = dict(sample_counts)
+        research_log("session_stop", session_id=session_id, trigger_source=trig_src, duration_s=round(wall_duration_s, 3), sample_count=len(rows), sample_counts=sample_counts, respiration_result=resp_result, respiration_tracker_ok=bool(resp_result.get("ok", False)))
         finalize_session(rows, resp_result, wall_duration_s, trigger_source=trig_src)
+        research_log("session_summary_saved", session_id=session_id, sample_count=len(rows), sample_counts=sample_counts, summary_file=str(OUT_DIR / f"{MODULE_ID}_summary.csv"))
 
-    def _record_csv_line(csv_line: str):
+    def _record_csv_line(csv_line: str, sample_source: str):
         parts = csv_line.split(",")
         if len(parts) != 4:
+            sample_counts["invalid_format"] += 1
             return
         try:
             mb_ms, gsr, bpm, temp_raw = (int(x) for x in parts)
         except ValueError:
+            sample_counts["invalid_values"] += 1
             return
 
         temp_c = raw_to_celsius(temp_raw)
+        now_wall = time.time()
+        sample_index = len(rows) + 1
+        sample_counts[sample_source] = sample_counts.get(sample_source, 0) + 1
         writer.writerow([
             datetime.now().isoformat(timespec="milliseconds"),
-            mb_ms, gsr, bpm, temp_raw, round(temp_c, 2)
+            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            round(now_wall, 6), round(now_wall - session_start_wall, 4), session_id,
+            MODULE_ID, get_active_route()[0], "simulation" if sim_mode else "hardware",
+            sample_source, sample_index, mb_ms, gsr, bpm, temp_raw, round(temp_c, 2)
         ])
         f.flush()
         rows.append((gsr, bpm, temp_raw, temp_c))
@@ -1008,6 +1064,7 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
             try:
                 line = read_line_fn()
             except serial.SerialException as exc:
+                research_log("serial_error", error=str(exc), session_id=session_id or None)
                 print(f"[{MODULE_ID}] Serial connection lost ({exc}). Reconnecting...")
                 break
 
@@ -1030,11 +1087,14 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
                     and (now - session_start_wall) >= 3.0
                     and (now - last_fallback_sample_t) >= 0.2
                 ):
+                    if sample_counts.get("fallback_sim", 0) == 0:
+                        research_log("fallback_simulation_started", session_id=session_id, reason="No hardware serial samples received within 3 seconds")
                     last_fallback_sample_t = now
-                    _record_csv_line(fallback_sim.sample_line(now - session_start_wall))
+                    _record_csv_line(fallback_sim.sample_line(now - session_start_wall), "fallback_sim")
                 continue
 
             if line == "__SWITCH_TO_HW__":
+                research_log("hardware_detected_switch", session_id=session_id or None)
                 print(f"[{MODULE_ID}] USB micro:bit detected — switching from simulation to hardware sensors.")
                 break
 
@@ -1056,7 +1116,7 @@ def run_capture_loop(read_line_fn, sim_mode: bool, fallback_sim: SimulatedMicrob
             elif writer is not None:
                 if not sim_mode:
                     hw_serial_seen = True
-                _record_csv_line(line)
+                _record_csv_line(line, "simulated" if sim_mode else "hardware")
 
     finally:
         set_capture_state(False, sim_mode=sim_mode)

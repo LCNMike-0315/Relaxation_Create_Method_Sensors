@@ -13,11 +13,12 @@ import os
 import socket
 import threading
 import time
+import platform
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,6 +47,23 @@ MOVE_COOLDOWN_ROUNDS = int(os.getenv("MOVE_COOLDOWN_ROUNDS", "3"))
 
 COSINE_CONFLICT_THRESHOLD = float(os.getenv("COSINE_CONFLICT_THRESHOLD", "0.95"))
 BODY_TEMP_THRESHOLD_C = float(os.getenv("BODY_TEMP_THRESHOLD_C", "36.0"))
+
+# Append-only event stream for research audit and system-reliability analysis.
+RESEARCH_EVENTS = OUT_DIR / f"{TOP_ID}_research_events.jsonl"
+_research_log_lock = threading.Lock()
+
+def research_log(event: str, **fields):
+    try:
+        OUT_DIR.mkdir(exist_ok=True)
+        row = {"timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+               "unix_time": time.time(), "monotonic_s": time.monotonic(),
+               "node_type": "top", "node_id": TOP_ID, "event": event,
+               "thread": threading.current_thread().name, **fields}
+        with _research_log_lock, RESEARCH_EVENTS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except Exception as exc:
+        print(f"[{TOP_ID}] Research log warning: {exc}")
+
 
 
 def _reading_signature(r: dict | None) -> str:
@@ -102,6 +120,7 @@ class MoveCooldownTracker:
         if sig != entry["last_reading_sig"]:
             entry["last_reading_sig"] = sig
             entry["rounds"] += 1
+            research_log("move_cooldown_progress", module_id=mod_id, completed_rounds=entry["rounds"], required_rounds=MOVE_COOLDOWN_ROUNDS, reading_signature=sig)
             print(
                 f"[{TOP_ID}] Cooldown round progress for {mod_id}: "
                 f"{entry['rounds']}/{MOVE_COOLDOWN_ROUNDS}"
@@ -248,6 +267,7 @@ def dispatch_capture_command(source: str = "scheduled_20min") -> dict:
     with state_lock:
         last_capture_cmd_info = info
 
+    research_log("capture_command_dispatched", command_id=cmd_id, source=source, issued_at=issued_iso, target_middle_ids=sorted(targets), results=results)
     append_event_csv(
         {
             "timestamp": issued_iso,
@@ -297,6 +317,7 @@ def assign_room_locked(mod_id: str, new_room: str, source: str = ""):
     if not new_room or new_room == old_room:
         return
     p["assigned_room"] = new_room
+    research_log("room_assignment", module_id=mod_id, previous_room=old_room, new_room=new_room, source=source, mode=p.get("mode"), latest_reading=p.get("latest_reading"))
     move_cooldown.record_move(mod_id, old_room, new_room, p.get("latest_reading"))
     if old_room != "UNASSIGNED" and old_room in middle_nodes:
         old_mid = middle_nodes[old_room]
@@ -918,6 +939,7 @@ class TopHandler(BaseHTTPRequestHandler):
             if not mid_id or not isinstance(readings, dict):
                 self._send_json(400, {"error": "Invalid ble_scan payload"})
                 return
+            research_log("ble_readings_received", middle_id=mid_id, client_ip=client_ip, readings=readings)
             with state_lock:
                 if mid_id in middle_nodes:
                     middle_nodes[mid_id]["last_seen"] = now
@@ -940,6 +962,7 @@ class TopHandler(BaseHTTPRequestHandler):
             event_type = str(payload.get("event", "sync"))
             trigger_mod = str(payload.get("trigger_module", "")).strip().upper()
 
+            research_log("middle_packet_received", middle_id=mid_id, client_ip=client_ip, event_type=event_type, payload=payload)
             with state_lock:
                 was_offline = (
                     mid_id not in middle_nodes
@@ -1002,7 +1025,11 @@ class TopHandler(BaseHTTPRequestHandler):
                         }
                     )
 
+            if event_type == "reading" and trigger_mod:
+                research_log("participant_reading_processed", middle_id=mid_id, module_id=trigger_mod, assigned_room=participants.get(trigger_mod, {}).get("assigned_room", ""), reading=next((b.get("latest_reading") for k,b in (payload.get("bottom_nodes") or {}).items() if k.upper()==trigger_mod), None), context_analysis=payload.get("context_analysis"))
+
             if was_offline:
+                research_log("middle_node_online", middle_id=mid_id, client_ip=client_ip)
                 print(f"[{TOP_ID}] Middle node ONLINE: {mid_id} ({client_ip})")
 
             self._send_json(200, {"ok": True, "top_id": TOP_ID})
@@ -1018,6 +1045,7 @@ class TopHandler(BaseHTTPRequestHandler):
                 p = ensure_participant_locked(mod_id)
                 p["mode"] = "manual"
                 assign_room_locked(mod_id, target_room, source="apply-move")
+                research_log("manual_move_applied", module_id=mod_id, target_room=target_room, client_ip=client_ip)
                 append_event_csv(
                     {
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -1040,7 +1068,9 @@ class TopHandler(BaseHTTPRequestHandler):
                 return
             with state_lock:
                 p = ensure_participant_locked(mod_id)
+                old_mode = p.get("mode", "auto")
                 p["mode"] = "auto" if mode == "auto" else "manual"
+                research_log("routing_mode_changed", module_id=mod_id, old_mode=old_mode, new_mode=p["mode"], requested_room=room, client_ip=client_ip)
                 if p["mode"] == "manual" and room:
                     assign_room_locked(mod_id, room, source="manual-switch")
                 elif p["mode"] == "auto":
@@ -1055,6 +1085,7 @@ class TopHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/reset":
+            research_log("cluster_reset_requested", client_ip=client_ip)
             with state_lock:
                 mid_urls = [m["url"] for m in middle_nodes.values() if m.get("url")]
                 for p in participants.values():
@@ -1067,6 +1098,7 @@ class TopHandler(BaseHTTPRequestHandler):
                 next_capture_cmd_ts = now + CAPTURE_INTERVAL_S
             for url in mid_urls:
                 post_json(f"{url}/api/reset", {}, timeout=2.5)
+            research_log("cluster_reset_completed", middle_count=len(mid_urls))
             self._send_json(200, {"ok": True})
             return
 
